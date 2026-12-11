@@ -1479,3 +1479,253 @@ fn test_profile_records_every_hit_without_changing_matches() {
     // ACGTT is 0x6f; its reverse complement AACGT is 0x1b, the canonical value.
     assert_eq!(rows[3][6], "1b");
 }
+
+#[test]
+fn test_translated_alphabet_matches_through_silent_changes_on_both_strands() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let reads_path = temp.path().join("reads.fq");
+    let index_path = temp.path().join("aa.bin");
+    let profile_path = temp.path().join("hits.tsv");
+    let matched_path = temp.path().join("matched.fq");
+
+    // M A K W D E R H I
+    let gene = "ATGGCTAAATGGGATGAACGTCATATT";
+    // The same protein with GCT -> GCC (alanine both), and its reverse complement.
+    let silent = "ATGGCCAAATGGGATGAACGTCATATT";
+    let silent_rc = "AATATGACGTTCATCCCATTTGGCCAT";
+    create_fasta(&ref_path, &[("gene", gene)]).unwrap();
+    let qual = "I".repeat(27);
+    create_fastq(
+        &reads_path,
+        &[
+            ("fwd", silent, &qual),
+            ("rev", silent_rc, &qual),
+            ("other", "ACACACACACACACACACACACACACA", &qual),
+        ],
+    )
+    .unwrap();
+
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("--saveref")
+        .arg(&index_path)
+        .arg("--outm")
+        .arg(&matched_path)
+        .arg("--profile")
+        .arg(&profile_path)
+        .args(["--k", "7", "--alphabet", "aa20", "--minhits", "3", "--order"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t2 reads"));
+
+    let profile = fs::read_to_string(&profile_path).unwrap();
+    let lines: Vec<&str> = profile.lines().collect();
+    assert!(lines[0].contains("alphabet=aa20\tk=7\tcanonical=false"));
+    assert_eq!(
+        lines[1],
+        "read_idx\tmate\tread_id\tread_len\twindows\tpos\tframe\tkmer"
+    );
+    // Positions of the hits in one reading frame.
+    let in_frame = |row: &str, frame: &str| -> Vec<String> {
+        let cols: Vec<&str> = row.split('\t').collect();
+        cols[5]
+            .split(',')
+            .zip(cols[6].split(','))
+            .filter(|(_, f)| *f == frame)
+            .map(|(p, _)| p.to_string())
+            .collect()
+    };
+    let fwd = lines.iter().find(|l| l.contains("\tfwd\t")).unwrap();
+    let rev = lines.iter().find(|l| l.contains("\trev\t")).unwrap();
+    assert_eq!(in_frame(fwd, "0"), ["0", "3", "6"], "profile was:\n{profile}");
+    assert_eq!(in_frame(rev, "3"), ["0", "3", "6"], "profile was:\n{profile}");
+    assert!(!profile.contains("\tother\t"));
+
+    // The same read fails as nucleotides at a k-mer of the same span: the change breaks
+    // every 21-base window but the last.
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--ref")
+        .arg(&ref_path)
+        .args(["--k", "21", "--minhits", "3", "--canonical"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t0 reads"));
+
+    // A saved index loads for its own alphabet and is refused for another.
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--binref")
+        .arg(&index_path)
+        .args(["--k", "7", "--alphabet", "aa20", "--minhits", "3"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Loaded"))
+        .stdout(predicate::str::contains("Matches:\t\t2 reads"));
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--binref")
+        .arg(&index_path)
+        .args(["--k", "7", "--alphabet", "murphy10"])
+        .assert()
+        .stderr(predicate::str::contains("Invalid serialized reference file"));
+
+    // k beyond what fits in 64 bits is refused.
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--ref")
+        .arg(&ref_path)
+        .args(["--k", "13", "--alphabet", "aa20"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("too large for --alphabet aa20"));
+}
+
+#[test]
+fn test_sharedwith_lists_index_kmers_found_in_another_fasta() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let host_path = temp.path().join("host.fa");
+    let out_path = temp.path().join("shared.bin");
+
+    create_fasta(&ref_path, &[("ref", "ACGTTGCAAGGCTA")]).unwrap();
+    // Shares ACGTT (as its reverse complement AACGT) and GGCTA with the reference.
+    create_fasta(&host_path, &[("h1", "GGAACGTGG"), ("h2", "TTGGCTATT")]).unwrap();
+
+    nucleaze_cmd()
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("--sharedwith")
+        .arg(&host_path)
+        .arg("--sharedout")
+        .arg(&out_path)
+        .args(["--k", "5", "--canonical", "--threads", "2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Wrote 2 index k-mer(s)"));
+
+    let bytes = fs::read(&out_path).unwrap();
+    let mut kmers: Vec<u64> = bytes
+        .chunks(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    kmers.sort();
+    // AACGT = 0x1b; GGCTA = 0b10_10_01_11_00 = 0x29c, smaller than its reverse complement.
+    assert_eq!(kmers, [0x1b, 0x29c]);
+
+    // --subtract removes those k-mers: a read that matched only through one of them no
+    // longer matches, and the reduced index can be saved and loaded.
+    let reads_path = temp.path().join("reads.fq");
+    let reduced_path = temp.path().join("reduced.bin");
+    create_fastq(
+        &reads_path,
+        &[
+            ("host_like", "GGAACGTGG", "IIIIIIIII"),
+            ("viral", "GTTGCAAGG", "IIIIIIIII"),
+        ],
+    )
+    .unwrap();
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--ref")
+        .arg(&ref_path)
+        .args(["--k", "5", "--canonical"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t2 reads"));
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("--subtract")
+        .arg(&out_path)
+        .arg("--saveref")
+        .arg(&reduced_path)
+        .args(["--k", "5", "--canonical"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Removed 2 k-mer(s)"))
+        .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--binref")
+        .arg(&reduced_path)
+        .args(["--k", "5", "--canonical"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Loaded 7 k-mer(s)"))
+        .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+
+    nucleaze_cmd()
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("--sharedwith")
+        .arg(&host_path)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must be given together"));
+}
+
+#[test]
+fn test_seqidmap_assigns_each_kmer_to_its_first_reference_sequence() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let map_path = temp.path().join("seqids.bin");
+
+    // Four 5-mers each; ACGTT is in both and belongs to the first.
+    create_fasta(
+        &ref_path,
+        &[("seqA first", "ACGTTGCA"), ("seqB", "ACGTTCCC")],
+    )
+    .unwrap();
+
+    nucleaze_cmd()
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("--seqidmap")
+        .arg(&map_path)
+        .args(["--k", "5", "--canonical", "--threads", "4"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Wrote 7 k-mer(s)"));
+
+    let bytes = fs::read(&map_path).unwrap();
+    assert_eq!(bytes.len(), 7 * 12);
+    let mut records: Vec<(u64, u32)> = bytes
+        .chunks(12)
+        .map(|r| {
+            (
+                u64::from_le_bytes(r[..8].try_into().unwrap()),
+                u32::from_le_bytes(r[8..].try_into().unwrap()),
+            )
+        })
+        .collect();
+    records.sort();
+    assert_eq!(records.iter().filter(|(_, n)| *n == 0).count(), 4);
+    assert_eq!(records.iter().filter(|(_, n)| *n == 1).count(), 3);
+    assert!(records.contains(&(0x1b, 0)), "shared k-mer goes to seqA");
+
+    let names = fs::read_to_string(temp.path().join("seqids.bin.names.tsv")).unwrap();
+    assert_eq!(names, "0\tseqA\n1\tseqB\n");
+
+    // Without --ref there is nothing to map.
+    nucleaze_cmd()
+        .arg("--binref")
+        .arg(&ref_path)
+        .arg("--seqidmap")
+        .arg(&map_path)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--seqidmap needs --ref"));
+}

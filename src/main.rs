@@ -51,6 +51,28 @@ OUTPUT PARAMETERS: use 'stdout.fa / stdout.fq to pipe to stdout'
                         Reads are scanned in full instead of stopping at
                         minhits, so this is slower. Matched and unmatched
                         outputs are unchanged.
+    --seqidmap <file>   With --ref: write every reference k-mer and the number
+                        of the first reference sequence that contains it
+                        (12-byte records: u64 k-mer, u32 number, little-endian)
+                        and <file>.names.tsv, then exit without reading reads.
+    --sharedwith <file> With --sharedout <file>: write the index k-mers that
+                        also occur in this FASTA (such as a host genome) as
+                        little-endian u64 values, then exit without reading
+                        reads.
+    --subtract <file>   Remove the k-mers listed in this file (the format
+                        --sharedout writes) from the index before it is used.
+                        With --saveref the reduced index is saved, also when
+                        it was loaded with --binref. Exact mode only.
+
+K-MER ALPHABET
+    --alphabet nt       nt, aa20, murphy10 or dayhoff6. Anything but nt
+                        translates reference and reads in all six reading
+                        frames and matches amino-acid k-mers; --k then counts
+                        residues (at most 12, 16 and 21) and a stop codon ends
+                        a k-mer. murphy10 and dayhoff6 merge similar amino
+                        acids into 10 and 6 groups. Exact mode only. With
+                        --profile, each hit also records its reading frame
+                        (0-2 forward, 3-5 reverse complement).
 
 MEMORY & PERFORMANCE PARAMETERS
     --k 21              (-k) K-mer size (number of bases per k-mer). Ranges
@@ -152,6 +174,26 @@ struct Args {
     /// Write every k-mer hit of every read to this TSV file
     #[arg(long)]
     profile: Option<String>,
+
+    /// Write each reference k-mer with the first reference sequence containing it, then exit
+    #[arg(long)]
+    seqidmap: Option<String>,
+
+    /// K-mer alphabet: nt, aa20, murphy10 or dayhoff6
+    #[arg(long)]
+    alphabet: Option<String>,
+
+    /// FASTA whose k-mers are looked up in the index; needs --sharedout
+    #[arg(long)]
+    sharedwith: Option<String>,
+
+    /// Output file for --sharedwith
+    #[arg(long)]
+    sharedout: Option<String>,
+
+    /// File of k-mers (as written by --sharedout) to remove from the index
+    #[arg(long)]
+    subtract: Option<String>,
 }
 
 fn main() -> io::Result<()> {
@@ -232,6 +274,20 @@ fn validate_args(args: &Args) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Please provide reference path: --ref <refs.fastx> or --binref <refs.bin>",
+        ));
+    }
+
+    if args.seqidmap.is_some() && args.r#ref.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Argument error: --seqidmap needs --ref <refs.fastx>",
+        ));
+    }
+
+    if args.sharedwith.is_some() != args.sharedout.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Argument error: --sharedwith and --sharedout must be given together",
         ));
     }
 

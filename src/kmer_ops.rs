@@ -91,6 +91,12 @@ impl KmerStore for HashShards {
 }
 
 impl HashShards {
+    /// Remove a k-mer; returns whether it was present.
+    pub fn remove(&mut self, kmer: &u64) -> bool {
+        let idx = self.map(kmer);
+        self.index[idx].remove(kmer)
+    }
+
     /// Tranpose reference index to a serializable format.
     pub fn serialize(&self) -> Vec<Vec<u64>> {
         self.index
@@ -501,6 +507,196 @@ impl KmerStore for MiniBloom {
     }
 }
 
+/// The alphabet k-mers are made of: nucleotides, or amino acids from translating the
+/// sequence in all six reading frames, optionally merged into groups of similar residues.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Alphabet {
+    Nt,
+    /// The 20 amino acids.
+    Aa20,
+    /// Murphy et al. 10 groups: LVIM, C, A, G, ST, P, FYW, EDNQ, KR, H.
+    Murphy10,
+    /// Dayhoff 6 groups: AGPST, C, DENQ, FWY, HKR, ILMV.
+    Dayhoff6,
+}
+
+impl Alphabet {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "nt" => Some(Alphabet::Nt),
+            "aa20" => Some(Alphabet::Aa20),
+            "murphy10" => Some(Alphabet::Murphy10),
+            "dayhoff6" => Some(Alphabet::Dayhoff6),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Alphabet::Nt => "nt",
+            Alphabet::Aa20 => "aa20",
+            Alphabet::Murphy10 => "murphy10",
+            Alphabet::Dayhoff6 => "dayhoff6",
+        }
+    }
+
+    /// Bits used per letter of a packed k-mer.
+    pub fn bits(self) -> u32 {
+        match self {
+            Alphabet::Nt => 2,
+            Alphabet::Aa20 => 5,
+            Alphabet::Murphy10 => 4,
+            Alphabet::Dayhoff6 => 3,
+        }
+    }
+
+    /// Longest k-mer that fits in 64 bits.
+    pub fn max_k(self) -> usize {
+        (64 / self.bits()) as usize
+    }
+
+    /// Residues that share a letter; the position of a group is its code.
+    fn groups(self) -> &'static [&'static str] {
+        match self {
+            Alphabet::Nt => &[],
+            Alphabet::Aa20 => &[
+                "A", "C", "D", "E", "F", "G", "H", "I", "K", "L", "M", "N", "P", "Q", "R", "S",
+                "T", "V", "W", "Y",
+            ],
+            Alphabet::Murphy10 => &["LVIM", "C", "A", "G", "ST", "P", "FYW", "EDNQ", "KR", "H"],
+            Alphabet::Dayhoff6 => &["AGPST", "C", "DENQ", "FWY", "HKR", "ILMV"],
+        }
+    }
+
+    /// Value stored in a saved index to mark its k and alphabet. It cannot be a real k-mer.
+    pub fn sentinel(self, k: usize) -> u64 {
+        let tag = match self {
+            Alphabet::Nt => 0u64,
+            Alphabet::Aa20 => 1,
+            Alphabet::Murphy10 => 2,
+            Alphabet::Dayhoff6 => 3,
+        };
+        u64::MAX ^ k as u64 ^ (tag << 8)
+    }
+}
+
+/// Six-frame translation of a nucleotide sequence into packed amino-acid k-mers.
+pub struct Translator {
+    pub alphabet: Alphabet,
+    k: usize,
+    bits: u32,
+    cap: u64,
+    top_shift: u32,
+    /// Letter code for each codon (bases packed A=0, C=1, G=2, T=3, first base highest);
+    /// `STOP` for stop codons.
+    table: [u8; 64],
+}
+
+const STOP: u8 = 0xFF;
+
+impl Translator {
+    pub fn new(alphabet: Alphabet, k: usize) -> Self {
+        assert!(alphabet != Alphabet::Nt, "nucleotide k-mers are not translated");
+        assert!(k >= 1 && k <= alphabet.max_k(), "k out of range for alphabet");
+        // The standard genetic code with bases in the order T, C, A, G.
+        const STANDARD: &[u8; 64] =
+            b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
+        const TCAG: [usize; 4] = [2, 1, 3, 0]; // position of A, C, G, T in "TCAG"
+        let mut code = [STOP; 256];
+        for (group, residues) in alphabet.groups().iter().enumerate() {
+            for residue in residues.bytes() {
+                code[residue as usize] = group as u8;
+            }
+        }
+        let mut table = [STOP; 64];
+        for (codon, entry) in table.iter_mut().enumerate() {
+            let idx = TCAG[codon >> 4] * 16 + TCAG[(codon >> 2) & 3] * 4 + TCAG[codon & 3];
+            *entry = code[STANDARD[idx] as usize];
+        }
+        let bits = alphabet.bits();
+        Translator {
+            alphabet,
+            k,
+            bits,
+            cap: if bits as usize * k >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << (bits as usize * k)) - 1
+            },
+            top_shift: bits * (k as u32 - 1),
+            table,
+        }
+    }
+
+    /// Number of bases spanned by one k-mer.
+    pub fn window_bases(&self) -> usize {
+        3 * self.k
+    }
+
+    /// Call `f(start, frame, kmer)` for every k-mer of every reading frame, where `start`
+    /// is the first base of the window in `seq`. Frames 0-2 read `seq` forwards and
+    /// frames 3-5 read its reverse complement; `start % 3` is the frame's offset. Both
+    /// strands pack a peptide the same way, first residue in the highest bits, so a
+    /// peptide has one value whichever strand it is read from. A stop codon ends the
+    /// k-mers of its frame and a base outside ACGT ends those of every frame.
+    /// `f` returns false to stop early.
+    #[inline(always)]
+    pub fn for_each_kmer<F: FnMut(u32, u8, u64) -> bool>(&self, seq: &[u8], mut f: F) {
+        let need = self.k as u32;
+        let span = 3 * self.k;
+        let mut codon = 0usize;
+        let mut rc_codon = 0usize;
+        let mut valid = 0usize;
+        let mut fwd = [0u64; 3];
+        let mut rev = [0u64; 3];
+        let mut fwd_len = [0u32; 3];
+        let mut rev_len = [0u32; 3];
+
+        for (i, &base) in seq.iter().enumerate() {
+            let Some(bits) = encode(base) else {
+                valid = 0;
+                fwd_len = [0; 3];
+                rev_len = [0; 3];
+                continue;
+            };
+            let bits = bits as usize;
+            codon = ((codon << 2) | bits) & 0x3F;
+            rc_codon = (rc_codon >> 2) | ((bits ^ 0b11) << 4);
+            valid += 1;
+            if valid < 3 {
+                continue;
+            }
+            // The codon ending here starts at i - 2, which has the same offset as i + 1.
+            let frame = (i + 1) % 3;
+            let start = (i + 1).wrapping_sub(span) as u32;
+
+            let letter = self.table[codon];
+            if letter == STOP {
+                fwd_len[frame] = 0;
+            } else {
+                fwd[frame] = ((fwd[frame] << self.bits) | letter as u64) & self.cap;
+                fwd_len[frame] += 1;
+                if fwd_len[frame] >= need && !f(start, frame as u8, fwd[frame]) {
+                    return;
+                }
+            }
+
+            // On the other strand the peptide runs right to left, so each new codon is
+            // one residue earlier and enters at the top.
+            let letter = self.table[rc_codon];
+            if letter == STOP {
+                rev_len[frame] = 0;
+            } else {
+                rev[frame] = (rev[frame] >> self.bits) | ((letter as u64) << self.top_shift);
+                rev_len[frame] += 1;
+                if rev_len[frame] >= need && !f(start, 3 + frame as u8, rev[frame]) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// K-mer encoding, storage, and sequence processing operations
 pub struct KmerProcessor<S: KmerStore> {
     pub k: usize,
@@ -508,6 +704,9 @@ pub struct KmerProcessor<S: KmerStore> {
     pub threshold: u8,
     pub use_canonical: bool,
     pub ref_kmers: S,
+    /// Set for amino-acid alphabets: k-mers then come from six-frame translation, `k`
+    /// counts residues, and `use_canonical` has no effect.
+    pub translator: Option<Translator>,
 }
 
 impl<S: KmerStore> KmerProcessor<S> {
@@ -522,11 +721,74 @@ impl<S: KmerStore> KmerProcessor<S> {
             threshold,
             use_canonical,
             ref_kmers,
+            translator: None,
+        }
+    }
+
+    /// Switch to k-mers of `alphabet`. Call before any k-mer is added.
+    pub fn with_alphabet(mut self, alphabet: Alphabet) -> Self {
+        self.translator = match alphabet {
+            Alphabet::Nt => None,
+            other => Some(Translator::new(other, self.k)),
+        };
+        self
+    }
+
+    pub fn alphabet(&self) -> Alphabet {
+        self.translator
+            .as_ref()
+            .map_or(Alphabet::Nt, |t| t.alphabet)
+    }
+
+    /// Number of bases spanned by one k-mer.
+    pub fn window_bases(&self) -> usize {
+        self.translator.as_ref().map_or(self.k, |t| t.window_bases())
+    }
+
+    /// Value stored in a saved index to mark its k and alphabet.
+    pub fn sentinel(&self) -> u64 {
+        self.alphabet().sentinel(self.k)
+    }
+
+    /// Call `f` with every k-mer of `seq` in the form the index stores.
+    pub fn for_each_kmer<F: FnMut(u64)>(&self, seq: &[u8], mut f: F) {
+        if let Some(translator) = &self.translator {
+            translator.for_each_kmer(seq, |_, _, kmer| {
+                f(kmer);
+                true
+            });
+            return;
+        }
+        let mut kmer = 0u64;
+        let mut valid = 0usize;
+        for &base in seq {
+            if let Some(bits) = encode(base) {
+                kmer = ((kmer << 2) | bits) & self.k_cap;
+                valid += 1;
+                if valid >= self.k {
+                    f(if self.use_canonical {
+                        canonical((kmer, self.k as u8)).0.0
+                    } else {
+                        kmer
+                    });
+                }
+            } else {
+                kmer = 0;
+                valid = 0;
+            }
         }
     }
 
     /// Add k-mers from sequence to reference index.
     pub fn process_ref(&self, seq: &[u8], subindex: &mut Vec<Vec<u64>>) {
+        if let Some(translator) = &self.translator {
+            translator.for_each_kmer(seq, |_, _, kmer| {
+                self.stage_kmer(kmer, subindex);
+                true
+            });
+            return;
+        }
+
         let mut kmer = 0u64;
         let mut valid = 0usize;
 
@@ -553,6 +815,17 @@ impl<S: KmerStore> KmerProcessor<S> {
 
     /// Check if a read has enough matching k-mers against the reference.
     pub fn process_read(&self, seq: &[u8]) -> bool {
+        if let Some(translator) = &self.translator {
+            let mut hits = 0u8;
+            translator.for_each_kmer(seq, |_, _, kmer| {
+                if self.contains_kmer(&kmer) {
+                    hits += 1;
+                }
+                hits < self.threshold
+            });
+            return hits >= self.threshold;
+        }
+
         if seq.len() < self.k {
             return false;
         }
@@ -602,8 +875,22 @@ impl<S: KmerStore> KmerProcessor<S> {
     /// Record every matching k-mer window in a read, without stopping at the threshold.
     /// Appends `(window start, queried k-mer)` to `hits` in read order and returns the
     /// number of valid windows examined. Used by `--profile`.
+    ///
+    /// With an amino-acid alphabet the first value is `start << 3 | frame`, where frames
+    /// 0-2 read the sequence forwards and 3-5 read its reverse complement.
     pub fn profile_read(&self, seq: &[u8], hits: &mut Vec<(u32, u64)>) -> u32 {
         let mut windows = 0u32;
+        if let Some(translator) = &self.translator {
+            translator.for_each_kmer(seq, |start, frame, kmer| {
+                windows += 1;
+                if self.contains_kmer(&kmer) {
+                    hits.push(((start << 3) | frame as u32, kmer));
+                }
+                true
+            });
+            return windows;
+        }
+
         let mut kmer = 0u64;
         let mut rc_kmer = 0u64;
         let mut valid = 0usize;
@@ -1610,5 +1897,225 @@ mod tests {
             processor.process_read_bloom(b"NAAAC"),
             "AAA and AAC after N must both be queried"
         );
+    }
+}
+
+#[cfg(test)]
+mod translation_tests {
+    use super::*;
+
+    fn translate(codon: &[u8]) -> Option<u8> {
+        const BASES: &[u8; 4] = b"TCAG";
+        const TABLE: &[u8; 64] =
+            b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
+        let mut idx = 0;
+        for base in codon {
+            idx = idx * 4 + BASES.iter().position(|b| b == &base.to_ascii_uppercase())?;
+        }
+        Some(TABLE[idx])
+    }
+
+    fn revcomp(seq: &[u8]) -> Vec<u8> {
+        seq.iter()
+            .rev()
+            .map(|b| match b.to_ascii_uppercase() {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                other => other,
+            })
+            .collect()
+    }
+
+    fn letter(alphabet: Alphabet, residue: u8) -> u64 {
+        alphabet
+            .groups()
+            .iter()
+            .position(|g| g.bytes().any(|r| r == residue))
+            .unwrap() as u64
+    }
+
+    /// Pack a window's peptide, or None if it has a stop codon or a base outside ACGT.
+    fn pack(alphabet: Alphabet, window: &[u8]) -> Option<u64> {
+        let mut kmer = 0u64;
+        for codon in window.chunks(3) {
+            let residue = translate(codon)?;
+            if residue == b'*' {
+                return None;
+            }
+            kmer = (kmer << alphabet.bits()) | letter(alphabet, residue);
+        }
+        Some(kmer)
+    }
+
+    /// Every k-mer of every frame, found one window at a time.
+    fn naive(alphabet: Alphabet, k: usize, seq: &[u8]) -> Vec<(u32, u8, u64)> {
+        let mut out = Vec::new();
+        if seq.len() < 3 * k {
+            return out;
+        }
+        for start in 0..=seq.len() - 3 * k {
+            let window = &seq[start..start + 3 * k];
+            if let Some(kmer) = pack(alphabet, window) {
+                out.push((start as u32, (start % 3) as u8, kmer));
+            }
+            if let Some(kmer) = pack(alphabet, &revcomp(window)) {
+                out.push((start as u32, 3 + (start % 3) as u8, kmer));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn single_pass(alphabet: Alphabet, k: usize, seq: &[u8]) -> Vec<(u32, u8, u64)> {
+        let mut out = Vec::new();
+        Translator::new(alphabet, k).for_each_kmer(seq, |start, frame, kmer| {
+            out.push((start, frame, kmer));
+            true
+        });
+        out.sort();
+        out
+    }
+
+    fn random_dna(len: usize, seed: u64, n_every: usize) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|i| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                if n_every > 0 && i % n_every == n_every - 1 {
+                    b'N'
+                } else {
+                    b"ACGTacgt"[(state >> 33) as usize % 8]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn codon_table_and_alphabets() {
+        assert_eq!(translate(b"ATG"), Some(b'M'));
+        assert_eq!(translate(b"TGG"), Some(b'W'));
+        assert_eq!(translate(b"TAA"), Some(b'*'));
+        assert_eq!(translate(b"GCT"), Some(b'A'));
+        assert_eq!(translate(b"AAA"), Some(b'K'));
+        for alphabet in [Alphabet::Aa20, Alphabet::Murphy10, Alphabet::Dayhoff6] {
+            let residues: String = alphabet.groups().concat();
+            let mut sorted: Vec<char> = residues.chars().collect();
+            sorted.sort();
+            assert_eq!(sorted.iter().collect::<String>(), "ACDEFGHIKLMNPQRSTVWY");
+            assert!(alphabet.groups().len() <= 1 << alphabet.bits());
+            assert_eq!(Alphabet::parse(alphabet.name()), Some(alphabet));
+        }
+        assert_eq!((Alphabet::Aa20.max_k(), Alphabet::Murphy10.max_k()), (12, 16));
+        assert_eq!(Alphabet::Dayhoff6.max_k(), 21);
+        assert_eq!(Alphabet::Nt.sentinel(24), u64::MAX ^ 24);
+    }
+
+    #[test]
+    fn one_peptide_has_one_value_on_either_strand() {
+        // ATG AAA TGG GCT = M K W A; one k-mer in frame 0.
+        let seq = b"ATGAAATGGGCT";
+        let t = Translator::new(Alphabet::Aa20, 4);
+        let expected = [b'M', b'K', b'W', b'A']
+            .iter()
+            .fold(0u64, |acc, r| (acc << 5) | letter(Alphabet::Aa20, *r));
+        let forward = single_pass(Alphabet::Aa20, 4, seq);
+        assert!(forward.contains(&(0, 0, expected)));
+        // Read from the other strand, the same peptide is found in a reverse frame.
+        let reverse = single_pass(Alphabet::Aa20, 4, &revcomp(seq));
+        assert!(reverse.contains(&(0, 3, expected)));
+        assert_eq!(t.window_bases(), 12);
+    }
+
+    #[test]
+    fn single_pass_matches_window_by_window_translation() {
+        for (alphabet, ks) in [
+            (Alphabet::Aa20, vec![1, 7, 12]),
+            (Alphabet::Murphy10, vec![9, 16]),
+            (Alphabet::Dayhoff6, vec![12, 21]),
+        ] {
+            for k in ks {
+                for seed in 0..4u64 {
+                    // Some sequences with scattered Ns, to test resets.
+                    let n_every = if seed % 2 == 0 { 0 } else { 97 };
+                    let seq = random_dna(400, seed * 31 + k as u64, n_every);
+                    let got = single_pass(alphabet, k, &seq);
+                    assert_eq!(got, naive(alphabet, k, &seq), "{:?} k={}", alphabet, k);
+                    if k <= 7 {
+                        assert!(!got.is_empty());
+                    }
+                }
+            }
+        }
+        // Shorter than one window: nothing.
+        assert!(single_pass(Alphabet::Aa20, 7, b"ATGAAATGGGCT").is_empty());
+    }
+
+    #[test]
+    fn reduced_alphabets_merge_similar_residues() {
+        // CTG (L) and ATT (I) are different residues in the same Murphy and Dayhoff group.
+        let a = b"GCTCTGGCT";
+        let b = b"GCTATTGCT";
+        for (alphabet, same) in [
+            (Alphabet::Aa20, false),
+            (Alphabet::Murphy10, true),
+            (Alphabet::Dayhoff6, true),
+        ] {
+            let ka = single_pass(alphabet, 3, a);
+            let kb = single_pass(alphabet, 3, b);
+            let frame0 = |v: &[(u32, u8, u64)]| v.iter().find(|x| x.1 == 0).unwrap().2;
+            assert_eq!(frame0(&ka) == frame0(&kb), same, "{:?}", alphabet);
+        }
+    }
+
+    #[test]
+    fn translated_processor_indexes_six_frames_and_matches_either_strand() {
+        let reference = random_dna(600, 7, 0);
+        let k = 7;
+        let mut processor =
+            KmerProcessor::new(k, 2, true, HashShards::new(0, 0.0)).with_alphabet(Alphabet::Aa20);
+        let mut staged = vec![Vec::new(); 1024];
+        processor.process_ref(&reference, &mut staged);
+        for kmer in staged.into_iter().flatten() {
+            processor.insert_kmer(&kmer);
+        }
+        assert_eq!(processor.alphabet(), Alphabet::Aa20);
+        assert_eq!(processor.window_bases(), 21);
+
+        let read = &reference[100..250];
+        let expected = naive(Alphabet::Aa20, k, read).len();
+        assert!(expected > 20, "need stop-free windows for a useful test");
+        for seq in [read.to_vec(), revcomp(read)] {
+            assert!(processor.process_read(&seq));
+            let mut hits = Vec::new();
+            let windows = processor.profile_read(&seq, &mut hits);
+            assert_eq!(windows as usize, expected);
+            assert_eq!(hits.len(), expected, "every window of a reference read matches");
+            for (packed, _) in &hits {
+                assert_eq!((packed >> 3) % 3, (packed & 7) % 3, "frame is start % 3");
+                assert!(packed & 7 < 6);
+            }
+        }
+
+        // A synonymous change keeps the frame's k-mers: GCT -> GCC, both alanine.
+        let mut coding = b"ATGGCTAAATGGGATGAACGTCATATT".to_vec(); // M A K W D E R H I
+        let mut p2 =
+            KmerProcessor::new(k, 1, false, HashShards::new(0, 0.0)).with_alphabet(Alphabet::Aa20);
+        let mut staged = vec![Vec::new(); 1024];
+        p2.process_ref(&coding, &mut staged);
+        for kmer in staged.into_iter().flatten() {
+            p2.insert_kmer(&kmer);
+        }
+        coding[5] = b'C';
+        let mut hits = Vec::new();
+        p2.profile_read(&coding, &mut hits);
+        let frame0: Vec<_> = hits.iter().filter(|(p, _)| p & 7 == 0).collect();
+        assert_eq!(frame0.len(), 3, "all three frame-0 windows still match");
+
+        let unrelated = random_dna(150, 99, 0);
+        assert!(!processor.process_read(&unrelated));
     }
 }
