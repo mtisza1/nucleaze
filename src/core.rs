@@ -87,6 +87,30 @@ impl Drop for ArenaSlotGuard {
 /// Decides whether one read matches the reference.
 type ReadFn = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
+/// Counts one read's matching windows, capped at the threshold (see `hit_count`).
+type CountFn = Arc<dyn Fn(&[u8]) -> u8 + Send + Sync>;
+
+/// Settings for `--pairhits`: the two reads of a pair match when their hits add up to
+/// `min_hits`, instead of either read reaching `min_hits` on its own.
+#[derive(Clone)]
+struct PairSum {
+    count: CountFn,
+    min_hits: u8,
+}
+
+/// Turns per-read hit counts into per-read match flags, one pair at a time: both reads
+/// of a pair take the same flag, which is true when their counts add up to `min_hits`.
+/// A trailing read with no partner is judged on its own count.
+fn pair_matches(counts: &[usize], min_hits: usize) -> Vec<bool> {
+    counts
+        .chunks(2)
+        .flat_map(|pair| {
+            let matched = pair.iter().sum::<usize>() >= min_hits;
+            std::iter::repeat_n(matched, pair.len())
+        })
+        .collect()
+}
+
 /// Appends `(window start, k-mer)` for every matching window of one read and returns
 /// the number of valid windows examined.
 type ProfileFn = Arc<dyn Fn(&[u8], &mut Vec<(u32, u64)>) -> u32 + Send + Sync>;
@@ -202,9 +226,17 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
             exit(1);
         }
         if fpr > 0.0 {
-            eprintln!("Error: --alphabet {} needs exact mode (--fpr 0)", alphabet.name());
+            eprintln!(
+                "Error: --alphabet {} needs exact mode (--fpr 0)",
+                alphabet.name()
+            );
             exit(1);
         }
+    }
+    let pair_hits = args.pairhits;
+    if pair_hits && fpr > 0.0 {
+        eprintln!("Error: --pairhits needs exact mode (--fpr 0)");
+        exit(1);
     }
     let subtract_path = args.subtract;
     if subtract_path.is_some() && fpr > 0.0 {
@@ -215,10 +247,19 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
     let shared_out = args.sharedout.unwrap_or_default();
 
     if let Some(map_path) = args.seqidmap {
-        return match write_seq_id_map(&ref_path, &map_path, k, use_canonical, alphabet, num_threads)
-        {
+        return match write_seq_id_map(
+            &ref_path,
+            &map_path,
+            k,
+            use_canonical,
+            alphabet,
+            num_threads,
+        ) {
             Ok(count) => {
-                println!("Wrote {} k-mer(s) with sequence numbers to {}", count, map_path);
+                println!(
+                    "Wrote {} k-mer(s) with sequence numbers to {}",
+                    count, map_path
+                );
                 Ok(())
             }
             Err(e) => {
@@ -278,6 +319,7 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
 
                     return run_inner(
                         read_fn,
+                        None,
                         profile_spec(&profile_path, &processor),
                         input,
                         in2,
@@ -337,6 +379,7 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
 
         run_inner(
             read_fn,
+            None,
             profile_spec(&profile_path, &processor),
             input,
             in2,
@@ -438,8 +481,17 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
             Arc::new(move |seq: &[u8]| p.process_read(seq))
         };
 
+        let pair_sum = pair_hits.then(|| PairSum {
+            count: {
+                let p = processor.clone();
+                Arc::new(move |seq: &[u8]| p.hit_count(seq))
+            },
+            min_hits,
+        });
+
         run_inner(
             read_fn,
+            pair_sum,
             profile_spec(&profile_path, &processor),
             input,
             in2,
@@ -457,6 +509,7 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
 
 fn run_inner(
     read_fn: ReadFn,
+    pair_sum: Option<PairSum>,
     profile: Option<ProfileSpec>,
     input: InputSource,
     in2: Option<String>,
@@ -491,6 +544,7 @@ fn run_inner(
         input,
         in2_path,
         read_fn,
+        pair_sum,
         profile,
         &outm_path,
         &outu_path,
@@ -1097,6 +1151,7 @@ fn process_reads(
     input: InputSource,
     reads2_path: String,
     read_fn: ReadFn,
+    pair_sum: Option<PairSum>,
     profile: Option<ProfileSpec>,
     matched_path: &str,
     unmatched_path: &str,
@@ -1144,6 +1199,8 @@ fn process_reads(
         .map(|p| (p.func.clone(), p.min_hits.max(1) as usize));
     let profile_frames = profile.as_ref().is_some_and(|p| p.frames);
     let paired = process_mode != ProcessMode::Unpaired;
+    // Single-end input has no pairs to add up, so every read is judged on its own.
+    let pair_sum = if paired { pair_sum } else { None };
 
     // Parser thread fills arenas and sends them for k-mer matching.
     let worker_thread = thread::spawn(move || -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -1165,6 +1222,7 @@ fn process_reads(
                              local_offsets: Vec<(u32, u32, u32, u32, u32, u32)>,
                              arena_slot: ArenaSlotGuard| {
             let read_fn = read_fn.clone();
+            let pair_sum = pair_sum.clone();
             let profile_fn = profile_fn.clone();
             let sender = parallel_sender.clone();
             let current_chunk_pos = parellel_chunk_pos.fetch_add(1, AtomicOrdering::SeqCst);
@@ -1174,17 +1232,30 @@ fn process_reads(
                 // multiple arena tasks in parallel. This avoids nested parallelism.
                 let mut profile_rows: Vec<u8> = Vec::new();
                 let matches: Vec<bool> = match &profile_fn {
-                    None => local_offsets
-                        .iter()
-                        .map(|(_, _, seq_start, seq_len, _, _)| {
-                            let seq =
-                                &local_arena[*seq_start as usize..(*seq_start + *seq_len) as usize];
-                            read_fn(seq)
-                        })
-                        .collect(),
+                    None => match &pair_sum {
+                        Some(pair_sum) => {
+                            let counts: Vec<usize> = local_offsets
+                                .iter()
+                                .map(|(_, _, seq_start, seq_len, _, _)| {
+                                    let seq = &local_arena
+                                        [*seq_start as usize..(*seq_start + *seq_len) as usize];
+                                    (pair_sum.count)(seq) as usize
+                                })
+                                .collect();
+                            pair_matches(&counts, pair_sum.min_hits.max(1) as usize)
+                        }
+                        None => local_offsets
+                            .iter()
+                            .map(|(_, _, seq_start, seq_len, _, _)| {
+                                let seq = &local_arena
+                                    [*seq_start as usize..(*seq_start + *seq_len) as usize];
+                                read_fn(seq)
+                            })
+                            .collect(),
+                    },
                     Some((profile_read, min_hits)) => {
                         let mut hits: Vec<(u32, u64)> = Vec::new();
-                        local_offsets
+                        let counts: Vec<usize> = local_offsets
                             .iter()
                             .enumerate()
                             .map(|(i, (id_start, id_len, seq_start, seq_len, _, _))| {
@@ -1210,9 +1281,13 @@ fn process_reads(
                                         profile_frames,
                                     );
                                 }
-                                hits.len() >= *min_hits
+                                hits.len()
                             })
-                            .collect()
+                            .collect();
+                        match &pair_sum {
+                            Some(_) => pair_matches(&counts, *min_hits),
+                            None => counts.iter().map(|&c| c >= *min_hits).collect(),
+                        }
                     }
                 };
 
@@ -1697,4 +1772,33 @@ fn write_read(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::pair_matches;
+
+    #[test]
+    fn pairs_match_when_their_counts_add_up_and_share_one_flag() {
+        // Pairs (1,2) (0,0) (3,0) (1,1) (0,1) with minhits 3.
+        let counts = [1, 2, 0, 0, 3, 0, 1, 1, 0, 1];
+        assert_eq!(
+            pair_matches(&counts, 3),
+            [
+                true, true, false, false, true, true, false, false, false, false
+            ]
+        );
+        // With minhits 1 any hit in either read passes the whole pair.
+        assert_eq!(
+            pair_matches(&counts, 1),
+            [true, true, false, false, true, true, true, true, true, true]
+        );
+    }
+
+    #[test]
+    fn a_read_without_a_partner_is_judged_alone() {
+        assert_eq!(pair_matches(&[1, 1, 2], 2), [true, true, true]);
+        assert_eq!(pair_matches(&[1, 1, 1], 2), [true, true, false]);
+        assert!(pair_matches(&[], 2).is_empty());
+    }
 }

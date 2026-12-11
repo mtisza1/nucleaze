@@ -596,8 +596,14 @@ const STOP: u8 = 0xFF;
 
 impl Translator {
     pub fn new(alphabet: Alphabet, k: usize) -> Self {
-        assert!(alphabet != Alphabet::Nt, "nucleotide k-mers are not translated");
-        assert!(k >= 1 && k <= alphabet.max_k(), "k out of range for alphabet");
+        assert!(
+            alphabet != Alphabet::Nt,
+            "nucleotide k-mers are not translated"
+        );
+        assert!(
+            k >= 1 && k <= alphabet.max_k(),
+            "k out of range for alphabet"
+        );
         // The standard genetic code with bases in the order T, C, A, G.
         const STANDARD: &[u8; 64] =
             b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
@@ -742,7 +748,9 @@ impl<S: KmerStore> KmerProcessor<S> {
 
     /// Number of bases spanned by one k-mer.
     pub fn window_bases(&self) -> usize {
-        self.translator.as_ref().map_or(self.k, |t| t.window_bases())
+        self.translator
+            .as_ref()
+            .map_or(self.k, |t| t.window_bases())
     }
 
     /// Value stored in a saved index to mark its k and alphabet.
@@ -870,6 +878,64 @@ impl<S: KmerStore> KmerProcessor<S> {
         }
 
         false
+    }
+
+    /// Count a read's matching k-mer windows, stopping once the count reaches the
+    /// threshold. The result is `min(hits, threshold)`, so `hit_count(seq) >= threshold`
+    /// is exactly `process_read(seq)`. Used by `--pairhits`, which adds the counts of the
+    /// two reads of a pair: capping loses nothing, because a read that reaches the
+    /// threshold on its own already makes the pair match.
+    pub fn hit_count(&self, seq: &[u8]) -> u8 {
+        let mut hits = 0u8;
+        if let Some(translator) = &self.translator {
+            translator.for_each_kmer(seq, |_, _, kmer| {
+                if self.contains_kmer(&kmer) {
+                    hits += 1;
+                }
+                hits < self.threshold
+            });
+            return hits;
+        }
+
+        if seq.len() < self.k {
+            return 0;
+        }
+
+        let mut kmer = 0;
+        let mut rc_kmer = 0;
+        let mut valid = 0;
+
+        for &base in seq {
+            match encode(base) {
+                Some(base) => {
+                    kmer = ((kmer << 2) | base) & self.k_cap;
+                    let rc_base = base ^ 0b11;
+                    rc_kmer = (rc_kmer >> 2) | (rc_base << (2 * (self.k - 1)));
+                    valid += 1;
+
+                    if valid >= self.k {
+                        let is_hit = if self.use_canonical {
+                            self.contains_kmer(&std::cmp::min(kmer, rc_kmer))
+                        } else {
+                            self.contains_kmer(&kmer)
+                        };
+                        if is_hit {
+                            hits += 1;
+                            if hits >= self.threshold {
+                                return hits;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    valid = 0;
+                    kmer = 0;
+                    rc_kmer = 0;
+                }
+            }
+        }
+
+        hits
     }
 
     /// Record every matching k-mer window in a read, without stopping at the threshold.
@@ -1623,6 +1689,42 @@ mod tests {
     }
 
     #[test]
+    fn hit_count_is_the_hit_total_capped_at_the_threshold() {
+        // Reference AAACCC has the 3-mers AAA, AAC, ACC, CCC.
+        let reference: &[u8] = b"AAACCC";
+        let candidates: [&[u8]; 7] = [
+            b"AAACNGGGTTT",
+            b"AAAC",
+            b"AAACCC",
+            b"TTTTTT",
+            b"AC",
+            b"",
+            b"GGGTTTAAACCC",
+        ];
+        for use_canonical in [false, true] {
+            for threshold in 1..=6u8 {
+                let mut processor = hash_processor(3, threshold, use_canonical);
+                add_hash_references(&mut processor, &[reference]);
+                for candidate in candidates {
+                    let mut hits = Vec::new();
+                    processor.profile_read(candidate, &mut hits);
+                    let count = processor.hit_count(candidate);
+                    assert_eq!(
+                        count as usize,
+                        hits.len().min(threshold as usize),
+                        "threshold={threshold} canonical={use_canonical} read={candidate:?}"
+                    );
+                    assert_eq!(
+                        count >= threshold,
+                        processor.process_read(candidate),
+                        "threshold={threshold} canonical={use_canonical} read={candidate:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sequences_at_k_and_k_plus_one_have_one_and_two_windows() {
         let processor = hash_processor(10, 1, false);
         for (sequence, expected_windows) in [
@@ -2009,7 +2111,10 @@ mod translation_tests {
             assert!(alphabet.groups().len() <= 1 << alphabet.bits());
             assert_eq!(Alphabet::parse(alphabet.name()), Some(alphabet));
         }
-        assert_eq!((Alphabet::Aa20.max_k(), Alphabet::Murphy10.max_k()), (12, 16));
+        assert_eq!(
+            (Alphabet::Aa20.max_k(), Alphabet::Murphy10.max_k()),
+            (12, 16)
+        );
         assert_eq!(Alphabet::Dayhoff6.max_k(), 21);
         assert_eq!(Alphabet::Nt.sentinel(24), u64::MAX ^ 24);
     }
@@ -2093,10 +2198,37 @@ mod translation_tests {
             let mut hits = Vec::new();
             let windows = processor.profile_read(&seq, &mut hits);
             assert_eq!(windows as usize, expected);
-            assert_eq!(hits.len(), expected, "every window of a reference read matches");
+            assert_eq!(
+                hits.len(),
+                expected,
+                "every window of a reference read matches"
+            );
             for (packed, _) in &hits {
                 assert_eq!((packed >> 3) % 3, (packed & 7) % 3, "frame is start % 3");
                 assert!(packed & 7 < 6);
+            }
+        }
+
+        // The capped count agrees with the full profile for translated k-mers too.
+        for threshold in [1u8, 2, 5, 200] {
+            let mut capped = KmerProcessor::new(k, threshold, true, HashShards::new(0, 0.0))
+                .with_alphabet(Alphabet::Aa20);
+            let mut staged = vec![Vec::new(); 1024];
+            capped.process_ref(&reference, &mut staged);
+            for kmer in staged.into_iter().flatten() {
+                capped.insert_kmer(&kmer);
+            }
+            for seq in [read.to_vec(), revcomp(read), b"ACGT".to_vec()] {
+                let mut hits = Vec::new();
+                capped.profile_read(&seq, &mut hits);
+                assert_eq!(
+                    capped.hit_count(&seq) as usize,
+                    hits.len().min(threshold as usize)
+                );
+                assert_eq!(
+                    capped.hit_count(&seq) >= threshold,
+                    capped.process_read(&seq)
+                );
             }
         }
 

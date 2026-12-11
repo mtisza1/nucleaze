@@ -1449,7 +1449,10 @@ fn test_profile_records_every_hit_without_changing_matches() {
         lines[0],
         "#nucleaze-profile\tversion=1\talphabet=nt\tk=5\tcanonical=true\tminhits=2"
     );
-    assert_eq!(lines[1], "read_idx\tmate\tread_id\tread_len\twindows\tpos\tkmer");
+    assert_eq!(
+        lines[1],
+        "read_idx\tmate\tread_id\tread_len\twindows\tpos\tkmer"
+    );
     assert_eq!(*lines.last().unwrap(), "#total_reads\t8");
 
     let rows: Vec<Vec<&str>> = lines[2..lines.len() - 1]
@@ -1517,7 +1520,15 @@ fn test_translated_alphabet_matches_through_silent_changes_on_both_strands() {
         .arg(&matched_path)
         .arg("--profile")
         .arg(&profile_path)
-        .args(["--k", "7", "--alphabet", "aa20", "--minhits", "3", "--order"])
+        .args([
+            "--k",
+            "7",
+            "--alphabet",
+            "aa20",
+            "--minhits",
+            "3",
+            "--order",
+        ])
         .assert()
         .success()
         .stdout(predicate::str::contains("Matches:\t\t2 reads"));
@@ -1541,8 +1552,16 @@ fn test_translated_alphabet_matches_through_silent_changes_on_both_strands() {
     };
     let fwd = lines.iter().find(|l| l.contains("\tfwd\t")).unwrap();
     let rev = lines.iter().find(|l| l.contains("\trev\t")).unwrap();
-    assert_eq!(in_frame(fwd, "0"), ["0", "3", "6"], "profile was:\n{profile}");
-    assert_eq!(in_frame(rev, "3"), ["0", "3", "6"], "profile was:\n{profile}");
+    assert_eq!(
+        in_frame(fwd, "0"),
+        ["0", "3", "6"],
+        "profile was:\n{profile}"
+    );
+    assert_eq!(
+        in_frame(rev, "3"),
+        ["0", "3", "6"],
+        "profile was:\n{profile}"
+    );
     assert!(!profile.contains("\tother\t"));
 
     // The same read fails as nucleotides at a k-mer of the same span: the change breaks
@@ -1575,7 +1594,9 @@ fn test_translated_alphabet_matches_through_silent_changes_on_both_strands() {
         .arg(&index_path)
         .args(["--k", "7", "--alphabet", "murphy10"])
         .assert()
-        .stderr(predicate::str::contains("Invalid serialized reference file"));
+        .stderr(predicate::str::contains(
+            "Invalid serialized reference file",
+        ));
 
     // k beyond what fits in 64 bits is refused.
     nucleaze_cmd()
@@ -1728,4 +1749,277 @@ fn test_seqidmap_assigns_each_kmer_to_its_first_reference_sequence() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("--seqidmap needs --ref"));
+}
+
+/// Runs one screen and returns the ids of the matched and unmatched reads (first file only
+/// for paired output).
+fn screen_ids(
+    temp: &TempDir,
+    name: &str,
+    inputs: &[&Path],
+    ref_path: &Path,
+    extra: &[&str],
+) -> (String, String) {
+    let m1 = temp.path().join(format!("{name}_m1.fq"));
+    let u1 = temp.path().join(format!("{name}_u1.fq"));
+    let mut cmd = nucleaze_cmd();
+    cmd.arg("--in").arg(inputs[0]);
+    if inputs.len() == 2 {
+        cmd.arg("--in2").arg(inputs[1]);
+        cmd.arg("--outm2")
+            .arg(temp.path().join(format!("{name}_m2.fq")));
+        cmd.arg("--outu2")
+            .arg(temp.path().join(format!("{name}_u2.fq")));
+    }
+    cmd.arg("--ref")
+        .arg(ref_path)
+        .arg("--outm")
+        .arg(&m1)
+        .arg("--outu")
+        .arg(&u1)
+        .args(["--k", "5"])
+        .args(extra)
+        .assert()
+        .success();
+    (
+        fs::read_to_string(&m1).unwrap(),
+        fs::read_to_string(&u1).unwrap(),
+    )
+}
+
+#[test]
+fn test_pairhits_adds_the_hits_of_both_reads() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let r1_path = temp.path().join("r1.fq");
+    let r2_path = temp.path().join("r2.fq");
+
+    // Reference 5-mers: ACGTA CGTAC GTACG TACGT.
+    create_fasta(&ref_path, &[("ref", "ACGTACGT")]).unwrap();
+    // minhits 3. Hits in (R1, R2): p0 = (2, 1) adds to 3; p1 = (2, 0) stays at 2;
+    // p2 = (0, 0); p3 = (3, 0) reaches 3 alone; p4 = (1, 1) adds to 2.
+    create_fastq(
+        &r1_path,
+        &[
+            ("p0_1", "ACGTAC", "IIIIII"),
+            ("p1_1", "ACGTAC", "IIIIII"),
+            ("p2_1", "TTTTTT", "IIIIII"),
+            ("p3_1", "ACGTACG", "IIIIIII"),
+            ("p4_1", "ACGTAT", "IIIIII"),
+        ],
+    )
+    .unwrap();
+    create_fastq(
+        &r2_path,
+        &[
+            ("p0_2", "ACGTAT", "IIIIII"),
+            ("p1_2", "GGGGGG", "IIIIII"),
+            ("p2_2", "CCCCCC", "IIIIII"),
+            ("p3_2", "GGGGGG", "IIIIII"),
+            ("p4_2", "ACGTAT", "IIIIII"),
+        ],
+    )
+    .unwrap();
+
+    let reads = [r1_path.as_path(), r2_path.as_path()];
+    let ids = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| l.starts_with('@'))
+            .map(|l| l.trim_start_matches('@').to_string())
+            .collect()
+    };
+
+    // Default: a pair passes when either read reaches minhits on its own.
+    let (matched, _) = screen_ids(&temp, "default", &reads, &ref_path, &["--minhits", "3"]);
+    assert_eq!(ids(&matched), ["p3_1"]);
+
+    // --pairhits: the two reads' hits are added.
+    let (matched, unmatched) = screen_ids(
+        &temp,
+        "pairhits",
+        &reads,
+        &ref_path,
+        &["--minhits", "3", "--pairhits"],
+    );
+    assert_eq!(ids(&matched), ["p0_1", "p3_1"]);
+    assert_eq!(ids(&unmatched), ["p1_1", "p2_1", "p4_1"]);
+
+    // At minhits 1 the two rules agree.
+    let (default1, _) = screen_ids(&temp, "default1", &reads, &ref_path, &["--minhits", "1"]);
+    let (pair1, _) = screen_ids(
+        &temp,
+        "pair1",
+        &reads,
+        &ref_path,
+        &["--minhits", "1", "--pairhits"],
+    );
+    assert_eq!(ids(&default1), ids(&pair1));
+
+    // Interleaved input gives the same answer as two files.
+    let inter_path = temp.path().join("inter.fq");
+    let mut inter = File::create(&inter_path).unwrap();
+    let r1_text = fs::read_to_string(&r1_path).unwrap();
+    let r2_text = fs::read_to_string(&r2_path).unwrap();
+    let r1_lines: Vec<&str> = r1_text.lines().collect();
+    let r2_lines: Vec<&str> = r2_text.lines().collect();
+    for i in (0..r1_lines.len()).step_by(4) {
+        for line in &r1_lines[i..i + 4] {
+            writeln!(inter, "{line}").unwrap();
+        }
+        for line in &r2_lines[i..i + 4] {
+            writeln!(inter, "{line}").unwrap();
+        }
+    }
+    drop(inter);
+    let (matched, _) = screen_ids(
+        &temp,
+        "inter",
+        &[inter_path.as_path()],
+        &ref_path,
+        &["--minhits", "3", "--pairhits", "--interinput"],
+    );
+    // Interleaved output carries both reads of each matched pair.
+    assert_eq!(ids(&matched), ["p0_1", "p0_2", "p3_1", "p3_2"]);
+}
+
+#[test]
+fn test_pairhits_leaves_single_end_input_unchanged() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let reads_path = temp.path().join("reads.fq");
+
+    create_fasta(&ref_path, &[("ref", "ACGTACGT")]).unwrap();
+    // Neighbouring reads that would add up to 3 hits if they were wrongly treated as a pair.
+    create_fastq(
+        &reads_path,
+        &[
+            ("a", "ACGTAC", "IIIIII"),   // 2 hits
+            ("b", "ACGTAT", "IIIIII"),   // 1 hit
+            ("c", "ACGTACG", "IIIIIII"), // 3 hits
+            ("d", "TTTTTT", "IIIIII"),   // none
+        ],
+    )
+    .unwrap();
+
+    let reads = [reads_path.as_path()];
+    for minhits in ["1", "2", "3"] {
+        let (plain_m, plain_u) =
+            screen_ids(&temp, "plain", &reads, &ref_path, &["--minhits", minhits]);
+        let (flag_m, flag_u) = screen_ids(
+            &temp,
+            "flag",
+            &reads,
+            &ref_path,
+            &["--minhits", minhits, "--pairhits"],
+        );
+        assert_eq!(plain_m, flag_m, "minhits {minhits}");
+        assert_eq!(plain_u, flag_u, "minhits {minhits}");
+    }
+    let (matched, _) = screen_ids(
+        &temp,
+        "three",
+        &reads,
+        &ref_path,
+        &["--minhits", "3", "--pairhits"],
+    );
+    assert!(matched.contains("@c") && !matched.contains("@a") && !matched.contains("@b"));
+}
+
+#[test]
+fn test_pairhits_applies_to_translated_screens_and_profile_mode() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let r1_path = temp.path().join("r1.fq");
+    let r2_path = temp.path().join("r2.fq");
+
+    // A 30-base coding sequence (10 residues); each read covers part of it.
+    let coding = "ATGGCTAAATGGGATGAACGTCATATTAAT";
+    create_fasta(&ref_path, &[("ref", coding)]).unwrap();
+    create_fastq(&r1_path, &[("p_1", &coding[..24], &"I".repeat(24))]).unwrap();
+    create_fastq(&r2_path, &[("p_2", &coding[6..], &"I".repeat(24))]).unwrap();
+
+    let run = |tag: &str, extra: &[&str]| -> (bool, String) {
+        let m1 = temp.path().join(format!("{tag}_m1.fq"));
+        let profile = temp.path().join(format!("{tag}_hits.tsv"));
+        nucleaze_cmd()
+            .arg("--in")
+            .arg(&r1_path)
+            .arg("--in2")
+            .arg(&r2_path)
+            .arg("--ref")
+            .arg(&ref_path)
+            .arg("--outm")
+            .arg(&m1)
+            .arg("--outm2")
+            .arg(temp.path().join(format!("{tag}_m2.fq")))
+            .arg("--outu")
+            .arg(temp.path().join(format!("{tag}_u1.fq")))
+            .arg("--outu2")
+            .arg(temp.path().join(format!("{tag}_u2.fq")))
+            .arg("--profile")
+            .arg(&profile)
+            .args(["--k", "7", "--alphabet", "aa20"])
+            .args(extra)
+            .assert()
+            .success();
+        (
+            fs::read_to_string(&m1).unwrap().contains("p_1"),
+            fs::read_to_string(&profile).unwrap(),
+        )
+    };
+
+    // Count each mate's hits from a full profile (positions are the 6th column).
+    let (_, profile) = run("count", &["--minhits", "1"]);
+    let mut counts = [0usize; 2];
+    for line in profile
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.starts_with("read_idx"))
+    {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let mate: usize = fields[1].parse().unwrap();
+        counts[mate - 1] = fields[5].split(',').count();
+    }
+    assert!(
+        counts[0] >= 2 && counts[1] >= 2,
+        "both reads need hits: {counts:?}"
+    );
+    let alone = counts[0].max(counts[1]);
+    let together = counts[0] + counts[1];
+
+    // Just above what either read reaches alone, and within what the two reach together.
+    let minhits = (alone + 1).to_string();
+    assert!(alone + 1 <= together);
+    let (matched, _) = run("plain", &["--minhits", &minhits]);
+    assert!(
+        !matched,
+        "neither read reaches {minhits} alone ({counts:?})"
+    );
+    let (matched, _) = run("pair", &["--minhits", &minhits, "--pairhits"]);
+    assert!(
+        matched,
+        "together the reads have {together} hits, minhits {minhits}"
+    );
+
+    // One more than the pair has in total passes nothing, with or without --pairhits.
+    let too_many = (together + 1).to_string();
+    let (matched, _) = run("none", &["--minhits", &too_many, "--pairhits"]);
+    assert!(!matched);
+}
+
+#[test]
+fn test_pairhits_is_rejected_in_bloom_mode() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let reads_path = temp.path().join("reads.fq");
+    create_fasta(&ref_path, &[("ref", "ACGTACGT")]).unwrap();
+    create_fastq(&reads_path, &[("a", "ACGTAC", "IIIIII")]).unwrap();
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--ref")
+        .arg(&ref_path)
+        .args(["--k", "5", "--fpr", "0.01", "--pairhits"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--pairhits needs exact mode"));
 }

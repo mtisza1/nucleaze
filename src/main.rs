@@ -63,6 +63,13 @@ OUTPUT PARAMETERS: use 'stdout.fa / stdout.fq to pipe to stdout'
                         --sharedout writes) from the index before it is used.
                         With --saveref the reduced index is saved, also when
                         it was loaded with --binref. Exact mode only.
+    --pairhits          Paired input: count the k-mer matches of both reads of
+                        a pair together. A pair is a match when its two reads'
+                        matches add up to --minhits, so one read with 2 matches
+                        and its mate with 1 pass at --minhits 3. Without this
+                        flag a pair matches when either read reaches --minhits
+                        alone. Single-end input is unchanged: each read is
+                        judged on its own. Exact mode only.
 
 K-MER ALPHABET
     --alphabet nt       nt, aa20, murphy10 or dayhoff6. Anything but nt
@@ -194,6 +201,10 @@ struct Args {
     /// File of k-mers (as written by --sharedout) to remove from the index
     #[arg(long)]
     subtract: Option<String>,
+
+    /// Paired input: a pair matches when both reads' k-mer hits together reach minhits
+    #[arg(long)]
+    pairhits: bool,
 }
 
 fn main() -> io::Result<()> {
