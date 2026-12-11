@@ -1373,3 +1373,109 @@ fn test_bloom_filter_large_ref_canonical() {
         matched
     );
 }
+
+#[test]
+fn test_profile_records_every_hit_without_changing_matches() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let r1_path = temp.path().join("r1.fq");
+    let r2_path = temp.path().join("r2.fq");
+    let profile_path = temp.path().join("hits.tsv");
+
+    create_fasta(&ref_path, &[("ref", "ACGTTGCAAGGCTA")]).unwrap();
+
+    create_fastq(
+        &r1_path,
+        &[
+            ("p0 a comment", "ACGTTGCA", "IIIIIIII"), // four overlapping hits
+            ("p1", "GGGGGGGG", "IIIIIIII"),           // no hits
+            ("p2", "ACGTTNGCAAG", "IIIIIIIIIII"),     // one hit either side of the N
+            ("p3", "ACGTTCCC", "IIIIIIII"),           // one hit, below minhits
+        ],
+    )
+    .unwrap();
+    create_fastq(
+        &r2_path,
+        &[
+            ("p0", "TTTTTTTT", "IIIIIIII"), // no hits
+            ("p1", "TAGCCTT", "IIIIIII"),   // reverse complement of AAGGCTA: three hits
+            ("p2", "CCCCCCCC", "IIIIIIII"),
+            ("p3", "CCCCCCCC", "IIIIIIII"),
+        ],
+    )
+    .unwrap();
+
+    let run = |matched: &Path, unmatched: &Path, profile: Option<&Path>| {
+        let mut cmd = nucleaze_cmd();
+        cmd.arg("--in")
+            .arg(&r1_path)
+            .arg("--in2")
+            .arg(&r2_path)
+            .arg("--ref")
+            .arg(&ref_path)
+            .arg("--outm")
+            .arg(matched)
+            .arg("--outu")
+            .arg(unmatched)
+            .args(["--k", "5", "--minhits", "2", "--canonical", "--order"]);
+        if let Some(path) = profile {
+            cmd.arg("--profile").arg(path);
+        }
+        cmd.assert().success();
+    };
+
+    let plain_m = temp.path().join("plain_m.fq");
+    let plain_u = temp.path().join("plain_u.fq");
+    let prof_m = temp.path().join("prof_m.fq");
+    let prof_u = temp.path().join("prof_u.fq");
+    run(&plain_m, &plain_u, None);
+    run(&prof_m, &prof_u, Some(&profile_path));
+
+    // Profiling must not change which reads match.
+    let matched = fs::read_to_string(&prof_m).unwrap();
+    assert_eq!(matched, fs::read_to_string(&plain_m).unwrap());
+    assert_eq!(
+        fs::read_to_string(&prof_u).unwrap(),
+        fs::read_to_string(&plain_u).unwrap()
+    );
+    for id in ["@p0", "@p1", "@p2"] {
+        assert!(matched.contains(id), "{id} should match");
+    }
+    assert!(!matched.contains("@p3"), "one hit is below minhits 2");
+
+    let profile = fs::read_to_string(&profile_path).unwrap();
+    let lines: Vec<&str> = profile.lines().collect();
+    assert_eq!(
+        lines[0],
+        "#nucleaze-profile\tversion=1\talphabet=nt\tk=5\tcanonical=true\tminhits=2"
+    );
+    assert_eq!(lines[1], "read_idx\tmate\tread_id\tread_len\twindows\tpos\tkmer");
+    assert_eq!(*lines.last().unwrap(), "#total_reads\t8");
+
+    let rows: Vec<Vec<&str>> = lines[2..lines.len() - 1]
+        .iter()
+        .map(|line| line.split('\t').collect())
+        .collect();
+    // (read_idx, mate, read_id, read_len, windows, pos); reads without hits have no row.
+    let expected = [
+        ("0", "1", "p0", "8", "4", "0,1,2,3"),
+        ("3", "2", "p1", "7", "3", "0,1,2"),
+        ("4", "1", "p2", "11", "2", "0,6"),
+        ("6", "1", "p3", "8", "4", "0"),
+    ];
+    assert_eq!(rows.len(), expected.len(), "profile was:\n{profile}");
+    for (row, want) in rows.iter().zip(expected) {
+        assert_eq!(
+            (row[0], row[1], row[2], row[3], row[4], row[5]),
+            want,
+            "profile was:\n{profile}"
+        );
+        assert_eq!(
+            row[6].split(',').count(),
+            row[5].split(',').count(),
+            "one k-mer per position"
+        );
+    }
+    // ACGTT is 0x6f; its reverse complement AACGT is 0x1b, the canonical value.
+    assert_eq!(rows[3][6], "1b");
+}

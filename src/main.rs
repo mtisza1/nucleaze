@@ -46,6 +46,11 @@ OUTPUT PARAMETERS: use 'stdout.fa / stdout.fq to pipe to stdout'
                         .fasta, FASTQ format otherwise.
     --outm2 <file>      Output file for 2nd pair of matched reads.
     --outu2 <file>      Output file for 2nd pair of unmatched reads.
+    --profile <file>    Write a TSV row for every read with at least one k-mer
+                        match, listing the position and value of every match.
+                        Reads are scanned in full instead of stopping at
+                        minhits, so this is slower. Matched and unmatched
+                        outputs are unchanged.
 
 MEMORY & PERFORMANCE PARAMETERS
     --k 21              (-k) K-mer size (number of bases per k-mer). Ranges
@@ -143,6 +148,10 @@ struct Args {
     /// False positive rate for bloom filter mode (0 = lossless mode)
     #[arg(long)]
     fpr: Option<f64>,
+
+    /// Write every k-mer hit of every read to this TSV file
+    #[arg(long)]
+    profile: Option<String>,
 }
 
 fn main() -> io::Result<()> {

@@ -599,6 +599,46 @@ impl<S: KmerStore> KmerProcessor<S> {
         false
     }
 
+    /// Record every matching k-mer window in a read, without stopping at the threshold.
+    /// Appends `(window start, queried k-mer)` to `hits` in read order and returns the
+    /// number of valid windows examined. Used by `--profile`.
+    pub fn profile_read(&self, seq: &[u8], hits: &mut Vec<(u32, u64)>) -> u32 {
+        let mut windows = 0u32;
+        let mut kmer = 0u64;
+        let mut rc_kmer = 0u64;
+        let mut valid = 0usize;
+        let rc_shift = 2 * (self.k - 1);
+
+        for (i, &base) in seq.iter().enumerate() {
+            match encode(base) {
+                Some(bits) => {
+                    kmer = ((kmer << 2) | bits) & self.k_cap;
+                    rc_kmer = (rc_kmer >> 2) | ((bits ^ 0b11) << rc_shift);
+                    valid += 1;
+
+                    if valid >= self.k {
+                        windows += 1;
+                        let query = if self.use_canonical {
+                            std::cmp::min(kmer, rc_kmer)
+                        } else {
+                            kmer
+                        };
+                        if self.contains_kmer(&query) {
+                            hits.push(((i + 1 - self.k) as u32, query));
+                        }
+                    }
+                }
+                None => {
+                    valid = 0;
+                    kmer = 0;
+                    rc_kmer = 0;
+                }
+            }
+        }
+
+        windows
+    }
+
     // KmerProcessor wrapper for KmerStore::stage().
     #[inline(always)]
     pub fn stage_kmer(&self, kmer: u64, subindex: &mut Vec<Vec<u64>>) {
@@ -1241,6 +1281,58 @@ mod tests {
         assert!(!processor.process_read(b"AA"));
         assert!(!processor.process_read(b"AANAA"));
         assert!(processor.process_read(b"AANAAA"));
+    }
+
+    #[test]
+    fn profile_read_records_every_hit_and_agrees_with_process_read() {
+        // Reference AAACCC has the 3-mers AAA, AAC, ACC, CCC.
+        let reference: &[u8] = b"AAACCC";
+        let read: &[u8] = b"AAACNGGGTTT";
+
+        let mut exact = hash_processor(3, 1, false);
+        add_hash_references(&mut exact, &[reference]);
+        let mut hits = Vec::new();
+        let windows = exact.profile_read(read, &mut hits);
+        // Windows: AAA, AAC before the N; GGG, GGT, GTT, TTT after it.
+        assert_eq!(windows, 6);
+        assert_eq!(
+            hits,
+            vec![(0, encode_forward(b"AAA")), (1, encode_forward(b"AAC"))],
+            "no window may span the N, and scanning continues past the first hit"
+        );
+
+        // With canonical k-mers, GGG and GGT (reverse complements of CCC and ACC) also hit,
+        // and each hit reports the canonical value that was looked up.
+        let mut canon = hash_processor(3, 1, true);
+        add_hash_references(&mut canon, &[reference]);
+        hits.clear();
+        canon.profile_read(read, &mut hits);
+        let positions: Vec<u32> = hits.iter().map(|h| h.0).collect();
+        assert_eq!(positions, vec![0, 1, 5, 6, 7, 8]);
+        for &(pos, kmer) in &hits {
+            let window = &read[pos as usize..pos as usize + 3];
+            assert_eq!(
+                kmer,
+                min(encode_forward(window), encode_reverse_complement(window))
+            );
+        }
+
+        // The number of recorded hits decides a match exactly as process_read does.
+        for threshold in 1..=8u8 {
+            for use_canonical in [false, true] {
+                let mut processor = hash_processor(3, threshold, use_canonical);
+                add_hash_references(&mut processor, &[reference]);
+                for candidate in [read, b"AAAC".as_slice(), b"TTTTTT", b"AC", b"GGGTTTAAACCC"] {
+                    hits.clear();
+                    processor.profile_read(candidate, &mut hits);
+                    assert_eq!(
+                        hits.len() >= threshold as usize,
+                        processor.process_read(candidate),
+                        "threshold={threshold} canonical={use_canonical} read={candidate:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

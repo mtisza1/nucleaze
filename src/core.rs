@@ -82,12 +82,47 @@ impl Drop for ArenaSlotGuard {
     }
 }
 
+/// Decides whether one read matches the reference.
+type ReadFn = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
+/// Appends `(window start, k-mer)` for every matching window of one read and returns
+/// the number of valid windows examined.
+type ProfileFn = Arc<dyn Fn(&[u8], &mut Vec<(u32, u64)>) -> u32 + Send + Sync>;
+
+/// Settings for `--profile`: write every k-mer hit of every read to a TSV file.
+struct ProfileSpec {
+    path: String,
+    func: ProfileFn,
+    min_hits: u8,
+    header: String,
+}
+
+const PROFILE_COLUMNS: &str = "read_idx\tmate\tread_id\tread_len\twindows\tpos\tkmer\n";
+
+fn profile_spec<S: KmerStore + 'static>(
+    path: &Option<String>,
+    processor: &Arc<KmerProcessor<S>>,
+) -> Option<ProfileSpec> {
+    let path = path.as_ref()?;
+    let p = processor.clone();
+    Some(ProfileSpec {
+        path: path.clone(),
+        min_hits: processor.threshold,
+        header: format!(
+            "#nucleaze-profile\tversion=1\talphabet=nt\tk={}\tcanonical={}\tminhits={}\n",
+            processor.k, processor.use_canonical, processor.threshold
+        ),
+        func: Arc::new(move |seq: &[u8], hits: &mut Vec<(u32, u64)>| p.profile_read(seq, hits)),
+    })
+}
+
 /// A read arena, its offsets, and its k-mer match results.
 struct SequenceChunk {
     id: u32,
     data_arena: Vec<u8>, // contiguous bytes for every read in this chunk
     offsets: Vec<(u32, u32, u32, u32, u32, u32)>, // (id_start, id_len, seq_start, seq_len, qual_start, qual_len)
     matches: Vec<bool>,                           // k-mer match results
+    profile: Vec<u8>,                             // `--profile` rows for this chunk
     _arena_slot: ArenaSlotGuard,                  // returns the slot when dropped
 }
 
@@ -137,6 +172,7 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
     let ref_path = args.r#ref.unwrap_or_default();
     let bin_kmers_path = args.binref.unwrap_or_default();
     let save_kmers_path = args.saveref.unwrap_or_default();
+    let profile_path = args.profile;
 
     // Copy settings needed after input and output paths are moved.
     let ordered_output = args.order;
@@ -181,13 +217,14 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
                         kmer_count, nkb_path, bloom.num_bits, bloom.num_hashes,
                     );
                     let processor = Arc::new(KmerProcessor::new(k, min_hits, use_canonical, bloom));
-                    let read_fn: Arc<dyn Fn(&[u8]) -> bool + Send + Sync> = {
+                    let read_fn: ReadFn = {
                         let p = processor.clone();
                         Arc::new(move |seq: &[u8]| p.process_read_bloom(seq))
                     };
 
                     return run_inner(
                         read_fn,
+                        profile_spec(&profile_path, &processor),
                         input,
                         in2,
                         outm,
@@ -239,13 +276,14 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
         }
 
         let processor = Arc::new(processor);
-        let read_fn: Arc<dyn Fn(&[u8]) -> bool + Send + Sync> = {
+        let read_fn: ReadFn = {
             let p = processor.clone();
             Arc::new(move |seq: &[u8]| p.process_read_bloom(seq))
         };
 
         run_inner(
             read_fn,
+            profile_spec(&profile_path, &processor),
             input,
             in2,
             outm,
@@ -297,13 +335,14 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
         }
 
         let processor = Arc::new(processor);
-        let read_fn: Arc<dyn Fn(&[u8]) -> bool + Send + Sync> = {
+        let read_fn: ReadFn = {
             let p = processor.clone();
             Arc::new(move |seq: &[u8]| p.process_read(seq))
         };
 
         run_inner(
             read_fn,
+            profile_spec(&profile_path, &processor),
             input,
             in2,
             outm,
@@ -319,7 +358,8 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
 }
 
 fn run_inner(
-    read_fn: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
+    read_fn: ReadFn,
+    profile: Option<ProfileSpec>,
     input: InputSource,
     in2: Option<String>,
     outm: Option<String>,
@@ -353,6 +393,7 @@ fn run_inner(
         input,
         in2_path,
         read_fn,
+        profile,
         &outm_path,
         &outu_path,
         &outm2_path,
@@ -812,7 +853,8 @@ fn detect_mode(
 fn process_reads(
     input: InputSource,
     reads2_path: String,
-    read_fn: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
+    read_fn: ReadFn,
+    profile: Option<ProfileSpec>,
     matched_path: &str,
     unmatched_path: &str,
     matched2_path: &str,
@@ -852,6 +894,13 @@ fn process_reads(
     let parallel_sender = chunk_sender.clone();
     let parellel_chunk_pos = chunk_pos.clone();
 
+    // In profile mode a read matches when its recorded hits reach minhits, which is the
+    // same decision `read_fn` makes with early exit.
+    let profile_fn: Option<(ProfileFn, usize)> = profile
+        .as_ref()
+        .map(|p| (p.func.clone(), p.min_hits.max(1) as usize));
+    let paired = process_mode != ProcessMode::Unpaired;
+
     // Parser thread fills arenas and sends them for k-mer matching.
     let worker_thread = thread::spawn(move || -> Result<(), Box<dyn Error + Send + Sync>> {
         let mut reader = match input {
@@ -872,26 +921,62 @@ fn process_reads(
                              local_offsets: Vec<(u32, u32, u32, u32, u32, u32)>,
                              arena_slot: ArenaSlotGuard| {
             let read_fn = read_fn.clone();
+            let profile_fn = profile_fn.clone();
             let sender = parallel_sender.clone();
             let current_chunk_pos = parellel_chunk_pos.fetch_add(1, AtomicOrdering::SeqCst);
 
             rayon::spawn(move || {
                 // Each Rayon task matches one arena sequentially, while Rayon runs
                 // multiple arena tasks in parallel. This avoids nested parallelism.
-                let matches: Vec<bool> = local_offsets
-                    .iter()
-                    .map(|(_, _, seq_start, seq_len, _, _)| {
-                        let seq =
-                            &local_arena[*seq_start as usize..(*seq_start + *seq_len) as usize];
-                        read_fn(seq)
-                    })
-                    .collect();
+                let mut profile_rows: Vec<u8> = Vec::new();
+                let matches: Vec<bool> = match &profile_fn {
+                    None => local_offsets
+                        .iter()
+                        .map(|(_, _, seq_start, seq_len, _, _)| {
+                            let seq =
+                                &local_arena[*seq_start as usize..(*seq_start + *seq_len) as usize];
+                            read_fn(seq)
+                        })
+                        .collect(),
+                    Some((profile_read, min_hits)) => {
+                        let mut hits: Vec<(u32, u64)> = Vec::new();
+                        local_offsets
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (id_start, id_len, seq_start, seq_len, _, _))| {
+                                let seq = &local_arena
+                                    [*seq_start as usize..(*seq_start + *seq_len) as usize];
+                                hits.clear();
+                                let windows = profile_read(seq, &mut hits);
+                                if !hits.is_empty() {
+                                    // Every chunk before the last holds CHUNK_SIZE reads, so
+                                    // this is the read's position in the input.
+                                    let read_idx =
+                                        current_chunk_pos as u64 * CHUNK_SIZE as u64 + i as u64;
+                                    let id = &local_arena
+                                        [*id_start as usize..(*id_start + *id_len) as usize];
+                                    write_profile_row(
+                                        &mut profile_rows,
+                                        read_idx,
+                                        if paired { i % 2 + 1 } else { 0 },
+                                        id,
+                                        seq.len(),
+                                        windows,
+                                        &hits,
+                                    );
+                                }
+                                hits.len() >= *min_hits
+                            })
+                            .collect()
+                    }
+                };
 
                 let chunk = SequenceChunk {
                     id: current_chunk_pos,
                     data_arena: local_arena,
                     offsets: local_offsets,
                     matches,
+                    profile: profile_rows,
                     _arena_slot: arena_slot,
                 };
 
@@ -1039,6 +1124,16 @@ fn process_reads(
             None
         };
 
+    let mut profile_writer = match &profile {
+        Some(spec) => {
+            let mut w = BufWriter::with_capacity(4_000_000, File::create(&spec.path)?);
+            w.write_all(spec.header.as_bytes())?;
+            w.write_all(PROFILE_COLUMNS.as_bytes())?;
+            Some(w)
+        }
+        None => None,
+    };
+
     let mseq_count = Arc::new(AtomicU64::new(0));
     let mbase_count = Arc::new(AtomicU64::new(0));
     let useq_count = Arc::new(AtomicU64::new(0));
@@ -1050,6 +1145,10 @@ fn process_reads(
         let arena = &chunk.data_arena;
         let offsets = &chunk.offsets;
         let matches = &chunk.matches;
+
+        if let Some(w) = profile_writer.as_mut() {
+            w.write_all(&chunk.profile)?;
+        }
 
         // Use stored offsets to borrow this read's ID, sequence, and quality slices.
         let get_read = |pos: usize| {
@@ -1239,6 +1338,13 @@ fn process_reads(
     if let Some(mut w) = u2_writer {
         w.flush()?;
     }
+    if let Some(mut w) = profile_writer {
+        // Reads without hits have no row, so record how many reads were examined.
+        let total_reads =
+            mseq_count.load(AtomicOrdering::Relaxed) + useq_count.load(AtomicOrdering::Relaxed);
+        writeln!(w, "#total_reads\t{}", total_reads)?;
+        w.flush()?;
+    }
 
     worker_thread.join().unwrap()?;
 
@@ -1260,6 +1366,36 @@ fn process_reads(
         useq_count.load(AtomicOrdering::Relaxed),
         ubase_count.load(AtomicOrdering::Relaxed),
     ))
+}
+
+/// Append one `--profile` row: a read and the start and value of each matching k-mer.
+/// `mate` is 1 or 2 for paired input and 0 for unpaired input.
+fn write_profile_row(
+    out: &mut Vec<u8>,
+    read_idx: u64,
+    mate: usize,
+    id: &[u8],
+    read_len: usize,
+    windows: u32,
+    hits: &[(u32, u64)],
+) {
+    // Vec<u8> writes cannot fail.
+    let _ = write!(out, "{}\t{}\t", read_idx, mate);
+    // Keep the ID up to the first whitespace so it cannot break the columns.
+    let id = id
+        .split(|b| b.is_ascii_whitespace())
+        .next()
+        .unwrap_or_default();
+    out.extend_from_slice(id);
+    let _ = write!(out, "\t{}\t{}\t", read_len, windows);
+    for (n, (pos, _)) in hits.iter().enumerate() {
+        let _ = write!(out, "{}{}", if n == 0 { "" } else { "," }, pos);
+    }
+    out.push(b'\t');
+    for (n, (_, kmer)) in hits.iter().enumerate() {
+        let _ = write!(out, "{}{:x}", if n == 0 { "" } else { "," }, kmer);
+    }
+    out.push(b'\n');
 }
 
 /// Write a single read to file in FASTA or FASTQ format
