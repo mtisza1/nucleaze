@@ -2,7 +2,10 @@
 mod core;
 
 use std::env;
+use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::Parser;
@@ -46,6 +49,67 @@ OUTPUT PARAMETERS: use 'stdout.fa / stdout.fq to pipe to stdout'
                         .fasta, FASTQ format otherwise.
     --outm2 <file>      Output file for 2nd pair of matched reads.
     --outu2 <file>      Output file for 2nd pair of unmatched reads.
+    --profile <file>    Write a TSV row for every read with at least one k-mer
+                        match, listing the position and value of every match.
+                        Reads are scanned in full instead of stopping at
+                        minhits, so this is slower. Matched and unmatched
+                        outputs use the same rules. See the README for the
+                        TSV columns and memory use.
+    --seqidmap <file>   With --ref: write every reference k-mer and the number
+                        of the first reference sequence that contains it
+                        (12-byte records: u64 k-mer, u32 number, little-endian)
+                        and <file>.names.tsv, then exit without reading reads.
+    --sharedwith <file> With --sharedout <file>: write the index k-mers that
+                        also occur in this FASTA (such as a host genome) as
+                        little-endian u64 values, then exit without reading
+                        reads.
+    --subtract <file>   Remove the k-mers listed in this file (the format
+                        --sharedout writes) from the index before it is used.
+                        With --saveref the reduced index is saved, also when
+                        it was loaded with --binref. Exact mode only.
+    --pairhits          Paired input: count the k-mer matches of both reads of
+                        a pair together. A pair is a match when its two reads'
+                        matches add up to --minhits, so one read with 2 matches
+                        and its mate with 1 pass at --minhits 3. Without this
+                        flag a pair matches when either read reaches --minhits
+                        alone. Single-end input is unchanged: each read is
+                        judged on its own. Exact mode only.
+
+K-MER ALPHABET
+    --alphabet nt       nt, aa20, murphy10, dayhoff6 or wobble. aa20, murphy10
+                        and dayhoff6 translate reference and reads in all six
+                        reading frames and match amino-acid k-mers; --k then
+                        counts residues (at most 12, 16 and 21) and a stop
+                        codon ends a k-mer. murphy10 and dayhoff6 merge similar
+                        amino acids into 10 and 6 groups. With --profile, each
+                        hit also records its reading frame (0-2 forward, 3-5
+                        reverse complement).
+                        wobble matches nucleotide seeds that read two bases and
+                        skip the third (11011...011), so changes at a codon's
+                        third position do not break them. --k then counts the
+                        two-base letters (at most 16): --k 12 reads 24 bases
+                        over a span of 35. Both strands give the same seed;
+                        --profile reports frame 0. All but nt: exact mode only.
+
+INDEX FILTERS (exact mode only)
+    --mindistinct 0     Remove index k-mers with fewer than this many different
+                        letters, such as poly-A or poly-Q runs. A letter is a
+                        base (nt), a two-base group (wobble) or an amino acid
+                        or amino-acid group. With --saveref the reduced index
+                        is saved, also when it was loaded with --binref.
+    --minentropy 0      Remove index k-mers whose letter composition has less
+                        Shannon entropy than this many bits.
+
+SECOND INDEX
+    --binref2 <file>    A second saved index (built earlier with --saveref).
+                        A read matches when either index matches it, so a
+                        nucleotide or wobble screen can run together with a
+                        translated one. Needs --k2. Not with --profile or
+                        --fpr. --canonical applies to both indexes.
+    --k2 <int>          K-mer size of the second index.
+    --alphabet2 nt      Alphabet of the second index.
+    --minhits2 1        Minimum matches for the second index.
+    --pairhits2         --pairhits for the second index.
 
 MEMORY & PERFORMANCE PARAMETERS
     --k 21              (-k) K-mer size (number of bases per k-mer). Ranges
@@ -143,6 +207,62 @@ struct Args {
     /// False positive rate for bloom filter mode (0 = lossless mode)
     #[arg(long)]
     fpr: Option<f64>,
+
+    /// Write every k-mer hit of every read to this TSV file
+    #[arg(long)]
+    profile: Option<String>,
+
+    /// Write each reference k-mer with the first reference sequence containing it, then exit
+    #[arg(long)]
+    seqidmap: Option<String>,
+
+    /// K-mer alphabet: nt, aa20, murphy10 or dayhoff6
+    #[arg(long)]
+    alphabet: Option<String>,
+
+    /// FASTA whose k-mers are looked up in the index; needs --sharedout
+    #[arg(long)]
+    sharedwith: Option<String>,
+
+    /// Output file for --sharedwith
+    #[arg(long)]
+    sharedout: Option<String>,
+
+    /// File of k-mers (as written by --sharedout) to remove from the index
+    #[arg(long)]
+    subtract: Option<String>,
+
+    /// Paired input: a pair matches when both reads' k-mer hits together reach minhits
+    #[arg(long)]
+    pairhits: bool,
+
+    /// Remove index k-mers with fewer different letters than this
+    #[arg(long)]
+    mindistinct: Option<u32>,
+
+    /// Remove index k-mers whose letters have less entropy (bits) than this
+    #[arg(long)]
+    minentropy: Option<f64>,
+
+    /// Second saved index; a read matches when either index matches it
+    #[arg(long)]
+    binref2: Option<String>,
+
+    /// K-mer size of the second index
+    #[arg(long)]
+    k2: Option<usize>,
+
+    /// Alphabet of the second index
+    #[arg(long)]
+    alphabet2: Option<String>,
+
+    /// Min number of k-mer hits for the second index
+    #[arg(long)]
+    minhits2: Option<u8>,
+
+    /// --pairhits for the second index
+    #[arg(long)]
+    pairhits2: bool,
 }
 
 fn main() -> io::Result<()> {
@@ -226,6 +346,37 @@ fn validate_args(args: &Args) -> io::Result<()> {
         ));
     }
 
+    if args.seqidmap.is_some() && args.r#ref.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Argument error: --seqidmap needs --ref <refs.fastx>",
+        ));
+    }
+
+    if args.sharedwith.is_some() != args.sharedout.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Argument error: --sharedwith and --sharedout must be given together",
+        ));
+    }
+
+    if args.sharedwith.is_some() && args.fpr.unwrap_or_default() > 0.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Argument error: --sharedwith and --sharedout need exact mode (--fpr 0)",
+        ));
+    }
+
+    if (args.seqidmap.is_some() && args.sharedout.is_some())
+        || ((args.seqidmap.is_some() || args.sharedout.is_some())
+            && (args.profile.is_some() || args.binref2.is_some()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Argument error: --seqidmap and --sharedout each select a separate mode and conflict with --profile and --binref2",
+        ));
+    }
+
     // Validate k-mer size (must fit in 64-bit encoding: 32 bases * 2 bits = 64 bits)
     if let Some(k) = args.k {
         if k > 32 {
@@ -285,5 +436,114 @@ fn validate_args(args: &Args) -> io::Result<()> {
     //     ));
     // }
 
+    validate_output_paths(args)
+}
+
+fn validate_output_paths(args: &Args) -> io::Result<()> {
+    let map_names = args
+        .seqidmap
+        .as_ref()
+        .map(|path| format!("{path}.names.tsv"));
+    let bloom = args.fpr.unwrap_or_default() > 0.0;
+    let index_path = |path: &String| {
+        if bloom {
+            format!("{path}.nkb")
+        } else {
+            path.clone()
+        }
+    };
+    let binref = args.binref.as_ref().map(index_path);
+    let saveref = args.saveref.as_ref().map(index_path);
+    let read_outputs = [
+        ("--outm", args.outm.as_deref()),
+        ("--outu", args.outu.as_deref()),
+        ("--outm2", args.outm2.as_deref()),
+        ("--outu2", args.outu2.as_deref()),
+    ];
+
+    let mut protected = vec![("--ref", args.r#ref.as_deref())];
+    let mut new_outputs = Vec::new();
+    if args.seqidmap.is_some() {
+        new_outputs.push(("--seqidmap", args.seqidmap.as_deref()));
+        new_outputs.push(("--seqidmap names file", map_names.as_deref()));
+    } else {
+        protected.extend([
+            ("--binref", args.binref.as_deref()),
+            ("--subtract", args.subtract.as_deref()),
+            ("--saveref", saveref.as_deref()),
+        ]);
+        if bloom {
+            protected.push(("--binref index", binref.as_deref()));
+        }
+        if args.sharedout.is_some() {
+            protected.push(("--sharedwith", args.sharedwith.as_deref()));
+            new_outputs.push(("--sharedout", args.sharedout.as_deref()));
+        } else {
+            protected.extend([
+                ("--in", args.r#in.as_deref().filter(|path| *path != "-")),
+                ("--in2", args.in2.as_deref()),
+            ]);
+            protected.extend(read_outputs);
+            let second_index = ("--binref2", args.binref2.as_deref());
+            for output in read_outputs
+                .into_iter()
+                .chain([("--saveref", saveref.as_deref())])
+            {
+                reject_path_collision(second_index, output)?;
+            }
+            new_outputs.push(("--profile", args.profile.as_deref()));
+        }
+    }
+
+    for output in new_outputs {
+        for other in &protected {
+            reject_path_collision(output, *other)?;
+        }
+        protected.push(output);
+    }
     Ok(())
+}
+
+fn reject_path_collision(
+    (left_flag, left): (&str, Option<&str>),
+    (right_flag, right): (&str, Option<&str>),
+) -> io::Result<()> {
+    let (Some(left), Some(right)) = (left, right) else {
+        return Ok(());
+    };
+    let (left, right) = (Path::new(left), Path::new(right));
+    let same_inode = match (fs::metadata(left), fs::metadata(right)) {
+        (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+        _ => false,
+    };
+    let same_destination = resolved_destination(left)
+        .zip(resolved_destination(right))
+        .is_some_and(|(left, right)| left == right);
+    if left == right || same_inode || same_destination {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Argument error: {left_flag} and {right_flag} refer to the same file"),
+        ));
+    }
+    Ok(())
+}
+
+fn resolved_destination(path: &Path) -> Option<PathBuf> {
+    let mut path = path.to_path_buf();
+    // A writer can create the missing target of a dangling symlink.
+    for _ in 0..40 {
+        if let Ok(resolved) = fs::canonicalize(&path) {
+            return Some(resolved);
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(target) = fs::read_link(&path) {
+            path = parent.join(target);
+        } else {
+            return Some(fs::canonicalize(parent).ok()?.join(path.file_name()?));
+        }
+    }
+    None
 }

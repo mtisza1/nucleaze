@@ -91,6 +91,24 @@ impl KmerStore for HashShards {
 }
 
 impl HashShards {
+    /// Remove a k-mer; returns whether it was present.
+    pub fn remove(&mut self, kmer: &u64) -> bool {
+        let idx = self.map(kmer);
+        self.index[idx].remove(kmer)
+    }
+
+    /// Keep only the k-mers for which `keep` returns true; returns how many were removed.
+    pub fn retain<F: Fn(&u64) -> bool + Sync>(&mut self, keep: F) -> usize {
+        self.index
+            .par_iter_mut()
+            .map(|set| {
+                let before = set.len();
+                set.retain(|kmer| keep(kmer));
+                before - set.len()
+            })
+            .sum()
+    }
+
     /// Tranpose reference index to a serializable format.
     pub fn serialize(&self) -> Vec<Vec<u64>> {
         self.index
@@ -501,6 +519,279 @@ impl KmerStore for MiniBloom {
     }
 }
 
+/// The alphabet k-mers are made of: nucleotides, or amino acids from translating the
+/// sequence in all six reading frames, optionally merged into groups of similar residues.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Alphabet {
+    Nt,
+    /// The 20 amino acids.
+    Aa20,
+    /// Murphy et al. 10 groups: LVIM, C, A, G, ST, P, FYW, EDNQ, KR, H.
+    Murphy10,
+    /// Dayhoff 6 groups: AGPST, C, DENQ, FWY, HKR, ILMV.
+    Dayhoff6,
+    /// Nucleotide seeds that skip every third base (pattern 11011...011), so a change at
+    /// a codon's third position leaves the seeds of that phase intact. A letter is a pair
+    /// of adjacent bases; `k` counts letters, so a seed reads 2k bases and spans 3k - 1.
+    /// Both strands of a window give the same seed.
+    Wobble,
+}
+
+/// How varied the letters of a packed k-mer are: the number of different letters, and
+/// the Shannon entropy of the letter composition in bits. `bits` is the width of one
+/// letter (`Alphabet::bits`).
+pub fn letter_complexity(kmer: u64, k: usize, bits: u32) -> (u32, f64) {
+    let mut counts = [0u8; 32];
+    let mask = (1u64 << bits) - 1;
+    for j in 0..k {
+        counts[((kmer >> (bits as usize * j)) & mask) as usize] += 1;
+    }
+    let mut distinct = 0u32;
+    let mut entropy = 0.0f64;
+    for &count in counts.iter().filter(|&&c| c > 0) {
+        distinct += 1;
+        let share = count as f64 / k as f64;
+        entropy -= share * share.log2();
+    }
+    (distinct, entropy)
+}
+
+/// Minimum letter variety an index k-mer must have (`--mindistinct`, `--minentropy`).
+/// Repetitive k-mers such as poly-Q or microsatellite seeds match unrelated genomes by
+/// chance far more often than they identify a reference.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ComplexityFilter {
+    pub min_distinct: u32,
+    pub min_entropy: f64,
+}
+
+impl ComplexityFilter {
+    pub fn is_active(&self) -> bool {
+        self.min_distinct > 0 || self.min_entropy > 0.0
+    }
+
+    pub fn keeps(&self, kmer: u64, k: usize, bits: u32) -> bool {
+        let (distinct, entropy) = letter_complexity(kmer, k, bits);
+        distinct >= self.min_distinct && entropy >= self.min_entropy
+    }
+}
+
+impl Alphabet {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "nt" => Some(Alphabet::Nt),
+            "aa20" => Some(Alphabet::Aa20),
+            "murphy10" => Some(Alphabet::Murphy10),
+            "dayhoff6" => Some(Alphabet::Dayhoff6),
+            "wobble" => Some(Alphabet::Wobble),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Alphabet::Nt => "nt",
+            Alphabet::Aa20 => "aa20",
+            Alphabet::Murphy10 => "murphy10",
+            Alphabet::Dayhoff6 => "dayhoff6",
+            Alphabet::Wobble => "wobble",
+        }
+    }
+
+    /// Bits used per letter of a packed k-mer.
+    pub fn bits(self) -> u32 {
+        match self {
+            Alphabet::Nt => 2,
+            Alphabet::Aa20 => 5,
+            Alphabet::Murphy10 => 4,
+            Alphabet::Dayhoff6 => 3,
+            Alphabet::Wobble => 4,
+        }
+    }
+
+    /// Longest k-mer that fits in 64 bits.
+    pub fn max_k(self) -> usize {
+        (64 / self.bits()) as usize
+    }
+
+    /// Residues that share a letter; the position of a group is its code.
+    fn groups(self) -> &'static [&'static str] {
+        match self {
+            Alphabet::Nt | Alphabet::Wobble => &[],
+            Alphabet::Aa20 => &[
+                "A", "C", "D", "E", "F", "G", "H", "I", "K", "L", "M", "N", "P", "Q", "R", "S",
+                "T", "V", "W", "Y",
+            ],
+            Alphabet::Murphy10 => &["LVIM", "C", "A", "G", "ST", "P", "FYW", "EDNQ", "KR", "H"],
+            Alphabet::Dayhoff6 => &["AGPST", "C", "DENQ", "FWY", "HKR", "ILMV"],
+        }
+    }
+
+    /// Value stored in a saved index to mark its k and alphabet. It cannot be a real k-mer.
+    pub fn sentinel(self, k: usize) -> u64 {
+        let tag = match self {
+            Alphabet::Nt => 0u64,
+            Alphabet::Aa20 => 1,
+            Alphabet::Murphy10 => 2,
+            Alphabet::Dayhoff6 => 3,
+            Alphabet::Wobble => 4,
+        };
+        u64::MAX ^ k as u64 ^ (tag << 8)
+    }
+}
+
+/// Six-frame translation of a nucleotide sequence into packed amino-acid k-mers.
+pub struct Translator {
+    pub alphabet: Alphabet,
+    k: usize,
+    bits: u32,
+    cap: u64,
+    top_shift: u32,
+    /// Letter code for each codon (bases packed A=0, C=1, G=2, T=3, first base highest);
+    /// `STOP` for stop codons.
+    table: [u8; 64],
+}
+
+const STOP: u8 = 0xFF;
+
+impl Translator {
+    pub fn new(alphabet: Alphabet, k: usize) -> Self {
+        assert!(
+            alphabet != Alphabet::Nt,
+            "nucleotide k-mers are not translated"
+        );
+        assert!(
+            k >= 1 && k <= alphabet.max_k(),
+            "k out of range for alphabet"
+        );
+        // The standard genetic code with bases in the order T, C, A, G.
+        const STANDARD: &[u8; 64] =
+            b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
+        const TCAG: [usize; 4] = [2, 1, 3, 0]; // position of A, C, G, T in "TCAG"
+        let mut code = [STOP; 256];
+        for (group, residues) in alphabet.groups().iter().enumerate() {
+            for residue in residues.bytes() {
+                code[residue as usize] = group as u8;
+            }
+        }
+        let mut table = [STOP; 64];
+        for (codon, entry) in table.iter_mut().enumerate() {
+            let idx = TCAG[codon >> 4] * 16 + TCAG[(codon >> 2) & 3] * 4 + TCAG[codon & 3];
+            *entry = code[STANDARD[idx] as usize];
+        }
+        let bits = alphabet.bits();
+        Translator {
+            alphabet,
+            k,
+            bits,
+            cap: if bits as usize * k >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << (bits as usize * k)) - 1
+            },
+            top_shift: bits * (k as u32 - 1),
+            table,
+        }
+    }
+
+    /// Number of bases spanned by one k-mer.
+    pub fn window_bases(&self) -> usize {
+        3 * self.k
+    }
+
+    /// Call `f(start, frame, kmer)` for every k-mer of every reading frame, where `start`
+    /// is the first base of the window in `seq`. Frames 0-2 read `seq` forwards and
+    /// frames 3-5 read its reverse complement; `start % 3` is the frame's offset. Both
+    /// strands pack a peptide the same way, first residue in the highest bits, so a
+    /// peptide has one value whichever strand it is read from. A stop codon ends the
+    /// k-mers of its frame and a base outside ACGT ends those of every frame.
+    /// `f` returns false to stop early.
+    #[inline(always)]
+    pub fn for_each_kmer<F: FnMut(u32, u8, u64) -> bool>(&self, seq: &[u8], mut f: F) {
+        if self.alphabet == Alphabet::Wobble {
+            // Seeds of k two-base letters with one skipped base between letters. The
+            // pattern reads the same backwards, so the smaller of a window's seed and
+            // its reverse complement's seed is one value for both strands.
+            let span = 3 * self.k - 1;
+            let mut fwd = [0u64; 3];
+            let mut rev = [0u64; 3];
+            let mut valid = 0usize;
+            let mut prev = 0u64;
+            for (i, &base) in seq.iter().enumerate() {
+                let Some(bits) = encode(base) else {
+                    valid = 0;
+                    continue;
+                };
+                valid += 1;
+                if valid >= 2 {
+                    let r = i % 3;
+                    fwd[r] = ((fwd[r] << 4) | (prev << 2) | bits) & self.cap;
+                    rev[r] = (rev[r] >> 4) | ((((bits ^ 3) << 2) | (prev ^ 3)) << self.top_shift);
+                    if valid >= span
+                        && !f((i + 1 - span) as u32, 0, std::cmp::min(fwd[r], rev[r]))
+                    {
+                        return;
+                    }
+                }
+                prev = bits;
+            }
+            return;
+        }
+        let need = self.k as u32;
+        let span = 3 * self.k;
+        let mut codon = 0usize;
+        let mut rc_codon = 0usize;
+        let mut valid = 0usize;
+        let mut fwd = [0u64; 3];
+        let mut rev = [0u64; 3];
+        let mut fwd_len = [0u32; 3];
+        let mut rev_len = [0u32; 3];
+
+        for (i, &base) in seq.iter().enumerate() {
+            let Some(bits) = encode(base) else {
+                valid = 0;
+                fwd_len = [0; 3];
+                rev_len = [0; 3];
+                continue;
+            };
+            let bits = bits as usize;
+            codon = ((codon << 2) | bits) & 0x3F;
+            rc_codon = (rc_codon >> 2) | ((bits ^ 0b11) << 4);
+            valid += 1;
+            if valid < 3 {
+                continue;
+            }
+            // The codon ending here starts at i - 2, which has the same offset as i + 1.
+            let frame = (i + 1) % 3;
+            let start = (i + 1).wrapping_sub(span) as u32;
+
+            let letter = self.table[codon];
+            if letter == STOP {
+                fwd_len[frame] = 0;
+            } else {
+                fwd[frame] = ((fwd[frame] << self.bits) | letter as u64) & self.cap;
+                fwd_len[frame] += 1;
+                if fwd_len[frame] >= need && !f(start, frame as u8, fwd[frame]) {
+                    return;
+                }
+            }
+
+            // On the other strand the peptide runs right to left, so each new codon is
+            // one residue earlier and enters at the top.
+            let letter = self.table[rc_codon];
+            if letter == STOP {
+                rev_len[frame] = 0;
+            } else {
+                rev[frame] = (rev[frame] >> self.bits) | ((letter as u64) << self.top_shift);
+                rev_len[frame] += 1;
+                if rev_len[frame] >= need && !f(start, 3 + frame as u8, rev[frame]) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// K-mer encoding, storage, and sequence processing operations
 pub struct KmerProcessor<S: KmerStore> {
     pub k: usize,
@@ -508,6 +799,9 @@ pub struct KmerProcessor<S: KmerStore> {
     pub threshold: u8,
     pub use_canonical: bool,
     pub ref_kmers: S,
+    /// Set for amino-acid alphabets: k-mers then come from six-frame translation, `k`
+    /// counts residues, and `use_canonical` has no effect.
+    pub translator: Option<Translator>,
 }
 
 impl<S: KmerStore> KmerProcessor<S> {
@@ -522,11 +816,76 @@ impl<S: KmerStore> KmerProcessor<S> {
             threshold,
             use_canonical,
             ref_kmers,
+            translator: None,
+        }
+    }
+
+    /// Switch to k-mers of `alphabet`. Call before any k-mer is added.
+    pub fn with_alphabet(mut self, alphabet: Alphabet) -> Self {
+        self.translator = match alphabet {
+            Alphabet::Nt => None,
+            other => Some(Translator::new(other, self.k)),
+        };
+        self
+    }
+
+    pub fn alphabet(&self) -> Alphabet {
+        self.translator
+            .as_ref()
+            .map_or(Alphabet::Nt, |t| t.alphabet)
+    }
+
+    /// Number of bases spanned by one k-mer.
+    pub fn window_bases(&self) -> usize {
+        self.translator
+            .as_ref()
+            .map_or(self.k, |t| t.window_bases())
+    }
+
+    /// Value stored in a saved index to mark its k and alphabet.
+    pub fn sentinel(&self) -> u64 {
+        self.alphabet().sentinel(self.k)
+    }
+
+    /// Call `f` with every k-mer of `seq` in the form the index stores.
+    pub fn for_each_kmer<F: FnMut(u64)>(&self, seq: &[u8], mut f: F) {
+        if let Some(translator) = &self.translator {
+            translator.for_each_kmer(seq, |_, _, kmer| {
+                f(kmer);
+                true
+            });
+            return;
+        }
+        let mut kmer = 0u64;
+        let mut valid = 0usize;
+        for &base in seq {
+            if let Some(bits) = encode(base) {
+                kmer = ((kmer << 2) | bits) & self.k_cap;
+                valid += 1;
+                if valid >= self.k {
+                    f(if self.use_canonical {
+                        canonical((kmer, self.k as u8)).0.0
+                    } else {
+                        kmer
+                    });
+                }
+            } else {
+                kmer = 0;
+                valid = 0;
+            }
         }
     }
 
     /// Add k-mers from sequence to reference index.
     pub fn process_ref(&self, seq: &[u8], subindex: &mut Vec<Vec<u64>>) {
+        if let Some(translator) = &self.translator {
+            translator.for_each_kmer(seq, |_, _, kmer| {
+                self.stage_kmer(kmer, subindex);
+                true
+            });
+            return;
+        }
+
         let mut kmer = 0u64;
         let mut valid = 0usize;
 
@@ -553,6 +912,17 @@ impl<S: KmerStore> KmerProcessor<S> {
 
     /// Check if a read has enough matching k-mers against the reference.
     pub fn process_read(&self, seq: &[u8]) -> bool {
+        if let Some(translator) = &self.translator {
+            let mut hits = 0u8;
+            translator.for_each_kmer(seq, |_, _, kmer| {
+                if self.contains_kmer(&kmer) {
+                    hits += 1;
+                }
+                hits < self.threshold
+            });
+            return hits >= self.threshold;
+        }
+
         if seq.len() < self.k {
             return false;
         }
@@ -597,6 +967,118 @@ impl<S: KmerStore> KmerProcessor<S> {
         }
 
         false
+    }
+
+    /// Count a read's matching k-mer windows, stopping once the count reaches the
+    /// threshold. The result is `min(hits, threshold)`, so `hit_count(seq) >= threshold`
+    /// is exactly `process_read(seq)`. Used by `--pairhits`, which adds the counts of the
+    /// two reads of a pair: capping loses nothing, because a read that reaches the
+    /// threshold on its own already makes the pair match.
+    pub fn hit_count(&self, seq: &[u8]) -> u8 {
+        let mut hits = 0u8;
+        if let Some(translator) = &self.translator {
+            translator.for_each_kmer(seq, |_, _, kmer| {
+                if self.contains_kmer(&kmer) {
+                    hits += 1;
+                }
+                hits < self.threshold
+            });
+            return hits;
+        }
+
+        if seq.len() < self.k {
+            return 0;
+        }
+
+        let mut kmer = 0;
+        let mut rc_kmer = 0;
+        let mut valid = 0;
+
+        for &base in seq {
+            match encode(base) {
+                Some(base) => {
+                    kmer = ((kmer << 2) | base) & self.k_cap;
+                    let rc_base = base ^ 0b11;
+                    rc_kmer = (rc_kmer >> 2) | (rc_base << (2 * (self.k - 1)));
+                    valid += 1;
+
+                    if valid >= self.k {
+                        let is_hit = if self.use_canonical {
+                            self.contains_kmer(&std::cmp::min(kmer, rc_kmer))
+                        } else {
+                            self.contains_kmer(&kmer)
+                        };
+                        if is_hit {
+                            hits += 1;
+                            if hits >= self.threshold {
+                                return hits;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    valid = 0;
+                    kmer = 0;
+                    rc_kmer = 0;
+                }
+            }
+        }
+
+        hits
+    }
+
+    /// Record every matching k-mer window in a read, without stopping at the threshold.
+    /// Appends `(window start, queried k-mer)` to `hits` in read order and returns the
+    /// number of valid windows examined. Used by `--profile`.
+    ///
+    /// With an amino-acid alphabet the first value is `start << 3 | frame`, where frames
+    /// 0-2 read the sequence forwards and 3-5 read its reverse complement.
+    pub fn profile_read(&self, seq: &[u8], hits: &mut Vec<(u32, u64)>) -> u32 {
+        let mut windows = 0u32;
+        if let Some(translator) = &self.translator {
+            translator.for_each_kmer(seq, |start, frame, kmer| {
+                windows += 1;
+                if self.contains_kmer(&kmer) {
+                    hits.push(((start << 3) | frame as u32, kmer));
+                }
+                true
+            });
+            return windows;
+        }
+
+        let mut kmer = 0u64;
+        let mut rc_kmer = 0u64;
+        let mut valid = 0usize;
+        let rc_shift = 2 * (self.k - 1);
+
+        for (i, &base) in seq.iter().enumerate() {
+            match encode(base) {
+                Some(bits) => {
+                    kmer = ((kmer << 2) | bits) & self.k_cap;
+                    rc_kmer = (rc_kmer >> 2) | ((bits ^ 0b11) << rc_shift);
+                    valid += 1;
+
+                    if valid >= self.k {
+                        windows += 1;
+                        let query = if self.use_canonical {
+                            std::cmp::min(kmer, rc_kmer)
+                        } else {
+                            kmer
+                        };
+                        if self.contains_kmer(&query) {
+                            hits.push(((i + 1 - self.k) as u32, query));
+                        }
+                    }
+                }
+                None => {
+                    valid = 0;
+                    kmer = 0;
+                    rc_kmer = 0;
+                }
+            }
+        }
+
+        windows
     }
 
     // KmerProcessor wrapper for KmerStore::stage().
@@ -814,6 +1296,125 @@ pub fn encode(b: u8) -> Option<u64> {
 
     let v = unsafe { *BASE_TABLE.get_unchecked(b as usize) };
     if v == 0xFF { None } else { Some(v as u64) }
+}
+
+#[cfg(test)]
+mod complexity_tests {
+    use super::*;
+
+    #[test]
+    fn letter_complexity_counts_letters_and_entropy() {
+        // Four 2-bit letters: A A A A.
+        assert_eq!(letter_complexity(0, 4, 2), (1, 0.0));
+        // A C G T: every letter once, two bits of entropy.
+        let (distinct, entropy) = letter_complexity(0b00_01_10_11, 4, 2);
+        assert_eq!(distinct, 4);
+        assert!((entropy - 2.0).abs() < 1e-12);
+        // Twelve 5-bit letters, half one letter and half another: one bit.
+        let kmer = (0..12).fold(0u64, |v, j| (v << 5) | if j % 2 == 0 { 3 } else { 17 });
+        let (distinct, entropy) = letter_complexity(kmer, 12, 5);
+        assert_eq!(distinct, 2);
+        assert!((entropy - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn filter_applies_both_minimums_and_retain_removes_the_rest() {
+        let filter = ComplexityFilter {
+            min_distinct: 3,
+            min_entropy: 0.0,
+        };
+        assert!(filter.is_active());
+        assert!(!ComplexityFilter::default().is_active());
+        assert!(!filter.keeps(0b00_01_00_01, 4, 2));
+        assert!(filter.keeps(0b00_01_10_01, 4, 2));
+        let by_entropy = ComplexityFilter {
+            min_distinct: 0,
+            min_entropy: 1.9,
+        };
+        assert!(by_entropy.keeps(0b00_01_10_11, 4, 2));
+        assert!(!by_entropy.keeps(0b00_01_10_01, 4, 2));
+
+        let mut store = HashShards::new(0, 0.0);
+        for kmer in [0b00_01_00_01u64, 0b00_01_10_01, 0b00_01_10_11] {
+            store.insert(&kmer);
+        }
+        let removed = store.retain(|kmer| filter.keeps(*kmer, 4, 2));
+        assert_eq!(removed, 1);
+        assert_eq!(store.count(), 2);
+        assert!(!store.contains(&0b00_01_00_01));
+    }
+}
+
+#[cfg(test)]
+mod wobble_tests {
+    use super::*;
+
+    fn seeds(seq: &[u8], k: usize) -> Vec<(u32, u64)> {
+        let t = Translator::new(Alphabet::Wobble, k);
+        let mut out = Vec::new();
+        t.for_each_kmer(seq, |start, _, kmer| {
+            out.push((start, kmer));
+            true
+        });
+        out
+    }
+
+    fn revcomp(seq: &[u8]) -> Vec<u8> {
+        seq.iter()
+            .rev()
+            .map(|b| match b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                other => *other,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wobble_seeds_ignore_every_third_base_and_match_either_strand() {
+        let seq = b"ATGGCTAAACGTTTGACCGGTATCCAGGAATGCTTAGCAAGTCCGATTGA".to_vec();
+        let k = 4; // span 11
+        let a = seeds(&seq, k);
+        assert_eq!(a.len(), seq.len() - 11 + 1);
+        assert_eq!(a[0].0, 0);
+        // Explicit value of the first window: letters at offsets (0,1) (3,4) (6,7) (9,10).
+        let enc = |b: u8| encode(b).unwrap();
+        let fwd = [0usize, 3, 6, 9]
+            .iter()
+            .fold(0u64, |v, &o| (v << 4) | (enc(seq[o]) << 2) | enc(seq[o + 1]));
+        let rc = revcomp(&seq[..11]);
+        let rev = [0usize, 3, 6, 9]
+            .iter()
+            .fold(0u64, |v, &o| (v << 4) | (enc(rc[o]) << 2) | enc(rc[o + 1]));
+        assert_eq!(a[0].1, fwd.min(rev));
+
+        // Changing every third base (offsets 2, 5, 8, ...) keeps the seeds of that phase.
+        let mut changed = seq.clone();
+        for i in (2..changed.len()).step_by(3) {
+            changed[i] = if changed[i] == b'A' { b'C' } else { b'A' };
+        }
+        let b = seeds(&changed, k);
+        for (x, y) in a.iter().zip(&b) {
+            if x.0 % 3 == 0 {
+                assert_eq!(x.1, y.1, "start {}", x.0);
+            }
+        }
+        assert!(a.iter().zip(&b).any(|(x, y)| x.1 != y.1));
+
+        // The reverse complement gives the same seeds in reverse order.
+        let mut c: Vec<u64> = seeds(&revcomp(&seq), k).into_iter().map(|s| s.1).collect();
+        c.reverse();
+        assert_eq!(a.iter().map(|s| s.1).collect::<Vec<_>>(), c);
+
+        // An N interrupts: no seed covers it.
+        let mut with_n = seq.clone();
+        with_n[20] = b'N';
+        for (start, _) in seeds(&with_n, k) {
+            assert!(start as usize > 20 || (start as usize) + 11 <= 20);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1244,6 +1845,94 @@ mod tests {
     }
 
     #[test]
+    fn profile_read_records_every_hit_and_agrees_with_process_read() {
+        // Reference AAACCC has the 3-mers AAA, AAC, ACC, CCC.
+        let reference: &[u8] = b"AAACCC";
+        let read: &[u8] = b"AAACNGGGTTT";
+
+        let mut exact = hash_processor(3, 1, false);
+        add_hash_references(&mut exact, &[reference]);
+        let mut hits = Vec::new();
+        let windows = exact.profile_read(read, &mut hits);
+        // Windows: AAA, AAC before the N; GGG, GGT, GTT, TTT after it.
+        assert_eq!(windows, 6);
+        assert_eq!(
+            hits,
+            vec![(0, encode_forward(b"AAA")), (1, encode_forward(b"AAC"))],
+            "no window may span the N, and scanning continues past the first hit"
+        );
+
+        // With canonical k-mers, GGG and GGT (reverse complements of CCC and ACC) also hit,
+        // and each hit reports the canonical value that was looked up.
+        let mut canon = hash_processor(3, 1, true);
+        add_hash_references(&mut canon, &[reference]);
+        hits.clear();
+        canon.profile_read(read, &mut hits);
+        let positions: Vec<u32> = hits.iter().map(|h| h.0).collect();
+        assert_eq!(positions, vec![0, 1, 5, 6, 7, 8]);
+        for &(pos, kmer) in &hits {
+            let window = &read[pos as usize..pos as usize + 3];
+            assert_eq!(
+                kmer,
+                min(encode_forward(window), encode_reverse_complement(window))
+            );
+        }
+
+        // The number of recorded hits decides a match exactly as process_read does.
+        for threshold in 1..=8u8 {
+            for use_canonical in [false, true] {
+                let mut processor = hash_processor(3, threshold, use_canonical);
+                add_hash_references(&mut processor, &[reference]);
+                for candidate in [read, b"AAAC".as_slice(), b"TTTTTT", b"AC", b"GGGTTTAAACCC"] {
+                    hits.clear();
+                    processor.profile_read(candidate, &mut hits);
+                    assert_eq!(
+                        hits.len() >= threshold as usize,
+                        processor.process_read(candidate),
+                        "threshold={threshold} canonical={use_canonical} read={candidate:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hit_count_is_the_hit_total_capped_at_the_threshold() {
+        // Reference AAACCC has the 3-mers AAA, AAC, ACC, CCC.
+        let reference: &[u8] = b"AAACCC";
+        let candidates: [&[u8]; 7] = [
+            b"AAACNGGGTTT",
+            b"AAAC",
+            b"AAACCC",
+            b"TTTTTT",
+            b"AC",
+            b"",
+            b"GGGTTTAAACCC",
+        ];
+        for use_canonical in [false, true] {
+            for threshold in 1..=6u8 {
+                let mut processor = hash_processor(3, threshold, use_canonical);
+                add_hash_references(&mut processor, &[reference]);
+                for candidate in candidates {
+                    let mut hits = Vec::new();
+                    processor.profile_read(candidate, &mut hits);
+                    let count = processor.hit_count(candidate);
+                    assert_eq!(
+                        count as usize,
+                        hits.len().min(threshold as usize),
+                        "threshold={threshold} canonical={use_canonical} read={candidate:?}"
+                    );
+                    assert_eq!(
+                        count >= threshold,
+                        processor.process_read(candidate),
+                        "threshold={threshold} canonical={use_canonical} read={candidate:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sequences_at_k_and_k_plus_one_have_one_and_two_windows() {
         let processor = hash_processor(10, 1, false);
         for (sequence, expected_windows) in [
@@ -1518,5 +2207,255 @@ mod tests {
             processor.process_read_bloom(b"NAAAC"),
             "AAA and AAC after N must both be queried"
         );
+    }
+}
+
+#[cfg(test)]
+mod translation_tests {
+    use super::*;
+
+    fn translate(codon: &[u8]) -> Option<u8> {
+        const BASES: &[u8; 4] = b"TCAG";
+        const TABLE: &[u8; 64] =
+            b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
+        let mut idx = 0;
+        for base in codon {
+            idx = idx * 4 + BASES.iter().position(|b| b == &base.to_ascii_uppercase())?;
+        }
+        Some(TABLE[idx])
+    }
+
+    fn revcomp(seq: &[u8]) -> Vec<u8> {
+        seq.iter()
+            .rev()
+            .map(|b| match b.to_ascii_uppercase() {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                other => other,
+            })
+            .collect()
+    }
+
+    fn letter(alphabet: Alphabet, residue: u8) -> u64 {
+        alphabet
+            .groups()
+            .iter()
+            .position(|g| g.bytes().any(|r| r == residue))
+            .unwrap() as u64
+    }
+
+    /// Pack a window's peptide, or None if it has a stop codon or a base outside ACGT.
+    fn pack(alphabet: Alphabet, window: &[u8]) -> Option<u64> {
+        let mut kmer = 0u64;
+        for codon in window.chunks(3) {
+            let residue = translate(codon)?;
+            if residue == b'*' {
+                return None;
+            }
+            kmer = (kmer << alphabet.bits()) | letter(alphabet, residue);
+        }
+        Some(kmer)
+    }
+
+    /// Every k-mer of every frame, found one window at a time.
+    fn naive(alphabet: Alphabet, k: usize, seq: &[u8]) -> Vec<(u32, u8, u64)> {
+        let mut out = Vec::new();
+        if seq.len() < 3 * k {
+            return out;
+        }
+        for start in 0..=seq.len() - 3 * k {
+            let window = &seq[start..start + 3 * k];
+            if let Some(kmer) = pack(alphabet, window) {
+                out.push((start as u32, (start % 3) as u8, kmer));
+            }
+            if let Some(kmer) = pack(alphabet, &revcomp(window)) {
+                out.push((start as u32, 3 + (start % 3) as u8, kmer));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn single_pass(alphabet: Alphabet, k: usize, seq: &[u8]) -> Vec<(u32, u8, u64)> {
+        let mut out = Vec::new();
+        Translator::new(alphabet, k).for_each_kmer(seq, |start, frame, kmer| {
+            out.push((start, frame, kmer));
+            true
+        });
+        out.sort();
+        out
+    }
+
+    fn random_dna(len: usize, seed: u64, n_every: usize) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|i| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                if n_every > 0 && i % n_every == n_every - 1 {
+                    b'N'
+                } else {
+                    b"ACGTacgt"[(state >> 33) as usize % 8]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn codon_table_and_alphabets() {
+        assert_eq!(translate(b"ATG"), Some(b'M'));
+        assert_eq!(translate(b"TGG"), Some(b'W'));
+        assert_eq!(translate(b"TAA"), Some(b'*'));
+        assert_eq!(translate(b"GCT"), Some(b'A'));
+        assert_eq!(translate(b"AAA"), Some(b'K'));
+        for alphabet in [Alphabet::Aa20, Alphabet::Murphy10, Alphabet::Dayhoff6] {
+            let residues: String = alphabet.groups().concat();
+            let mut sorted: Vec<char> = residues.chars().collect();
+            sorted.sort();
+            assert_eq!(sorted.iter().collect::<String>(), "ACDEFGHIKLMNPQRSTVWY");
+            assert!(alphabet.groups().len() <= 1 << alphabet.bits());
+            assert_eq!(Alphabet::parse(alphabet.name()), Some(alphabet));
+        }
+        assert_eq!(
+            (Alphabet::Aa20.max_k(), Alphabet::Murphy10.max_k()),
+            (12, 16)
+        );
+        assert_eq!(Alphabet::Dayhoff6.max_k(), 21);
+        assert_eq!(Alphabet::Nt.sentinel(24), u64::MAX ^ 24);
+    }
+
+    #[test]
+    fn one_peptide_has_one_value_on_either_strand() {
+        // ATG AAA TGG GCT = M K W A; one k-mer in frame 0.
+        let seq = b"ATGAAATGGGCT";
+        let t = Translator::new(Alphabet::Aa20, 4);
+        let expected = [b'M', b'K', b'W', b'A']
+            .iter()
+            .fold(0u64, |acc, r| (acc << 5) | letter(Alphabet::Aa20, *r));
+        let forward = single_pass(Alphabet::Aa20, 4, seq);
+        assert!(forward.contains(&(0, 0, expected)));
+        // Read from the other strand, the same peptide is found in a reverse frame.
+        let reverse = single_pass(Alphabet::Aa20, 4, &revcomp(seq));
+        assert!(reverse.contains(&(0, 3, expected)));
+        assert_eq!(t.window_bases(), 12);
+    }
+
+    #[test]
+    fn single_pass_matches_window_by_window_translation() {
+        for (alphabet, ks) in [
+            (Alphabet::Aa20, vec![1, 7, 12]),
+            (Alphabet::Murphy10, vec![9, 16]),
+            (Alphabet::Dayhoff6, vec![12, 21]),
+        ] {
+            for k in ks {
+                for seed in 0..4u64 {
+                    // Some sequences with scattered Ns, to test resets.
+                    let n_every = if seed % 2 == 0 { 0 } else { 97 };
+                    let seq = random_dna(400, seed * 31 + k as u64, n_every);
+                    let got = single_pass(alphabet, k, &seq);
+                    assert_eq!(got, naive(alphabet, k, &seq), "{:?} k={}", alphabet, k);
+                    if k <= 7 {
+                        assert!(!got.is_empty());
+                    }
+                }
+            }
+        }
+        // Shorter than one window: nothing.
+        assert!(single_pass(Alphabet::Aa20, 7, b"ATGAAATGGGCT").is_empty());
+    }
+
+    #[test]
+    fn reduced_alphabets_merge_similar_residues() {
+        // CTG (L) and ATT (I) are different residues in the same Murphy and Dayhoff group.
+        let a = b"GCTCTGGCT";
+        let b = b"GCTATTGCT";
+        for (alphabet, same) in [
+            (Alphabet::Aa20, false),
+            (Alphabet::Murphy10, true),
+            (Alphabet::Dayhoff6, true),
+        ] {
+            let ka = single_pass(alphabet, 3, a);
+            let kb = single_pass(alphabet, 3, b);
+            let frame0 = |v: &[(u32, u8, u64)]| v.iter().find(|x| x.1 == 0).unwrap().2;
+            assert_eq!(frame0(&ka) == frame0(&kb), same, "{:?}", alphabet);
+        }
+    }
+
+    #[test]
+    fn translated_processor_indexes_six_frames_and_matches_either_strand() {
+        let reference = random_dna(600, 7, 0);
+        let k = 7;
+        let mut processor =
+            KmerProcessor::new(k, 2, true, HashShards::new(0, 0.0)).with_alphabet(Alphabet::Aa20);
+        let mut staged = vec![Vec::new(); 1024];
+        processor.process_ref(&reference, &mut staged);
+        for kmer in staged.into_iter().flatten() {
+            processor.insert_kmer(&kmer);
+        }
+        assert_eq!(processor.alphabet(), Alphabet::Aa20);
+        assert_eq!(processor.window_bases(), 21);
+
+        let read = &reference[100..250];
+        let expected = naive(Alphabet::Aa20, k, read).len();
+        assert!(expected > 20, "need stop-free windows for a useful test");
+        for seq in [read.to_vec(), revcomp(read)] {
+            assert!(processor.process_read(&seq));
+            let mut hits = Vec::new();
+            let windows = processor.profile_read(&seq, &mut hits);
+            assert_eq!(windows as usize, expected);
+            assert_eq!(
+                hits.len(),
+                expected,
+                "every window of a reference read matches"
+            );
+            for (packed, _) in &hits {
+                assert_eq!((packed >> 3) % 3, (packed & 7) % 3, "frame is start % 3");
+                assert!(packed & 7 < 6);
+            }
+        }
+
+        // The capped count agrees with the full profile for translated k-mers too.
+        for threshold in [1u8, 2, 5, 200] {
+            let mut capped = KmerProcessor::new(k, threshold, true, HashShards::new(0, 0.0))
+                .with_alphabet(Alphabet::Aa20);
+            let mut staged = vec![Vec::new(); 1024];
+            capped.process_ref(&reference, &mut staged);
+            for kmer in staged.into_iter().flatten() {
+                capped.insert_kmer(&kmer);
+            }
+            for seq in [read.to_vec(), revcomp(read), b"ACGT".to_vec()] {
+                let mut hits = Vec::new();
+                capped.profile_read(&seq, &mut hits);
+                assert_eq!(
+                    capped.hit_count(&seq) as usize,
+                    hits.len().min(threshold as usize)
+                );
+                assert_eq!(
+                    capped.hit_count(&seq) >= threshold,
+                    capped.process_read(&seq)
+                );
+            }
+        }
+
+        // A synonymous change keeps the frame's k-mers: GCT -> GCC, both alanine.
+        let mut coding = b"ATGGCTAAATGGGATGAACGTCATATT".to_vec(); // M A K W D E R H I
+        let mut p2 =
+            KmerProcessor::new(k, 1, false, HashShards::new(0, 0.0)).with_alphabet(Alphabet::Aa20);
+        let mut staged = vec![Vec::new(); 1024];
+        p2.process_ref(&coding, &mut staged);
+        for kmer in staged.into_iter().flatten() {
+            p2.insert_kmer(&kmer);
+        }
+        coding[5] = b'C';
+        let mut hits = Vec::new();
+        p2.profile_read(&coding, &mut hits);
+        let frame0: Vec<_> = hits.iter().filter(|(p, _)| p & 7 == 0).collect();
+        assert_eq!(frame0.len(), 3, "all three frame-0 windows still match");
+
+        let unrelated = random_dna(150, 99, 0);
+        assert!(!processor.process_read(&unrelated));
     }
 }
