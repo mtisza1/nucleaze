@@ -2,7 +2,10 @@
 mod core;
 
 use std::env;
+use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::Parser;
@@ -50,7 +53,8 @@ OUTPUT PARAMETERS: use 'stdout.fa / stdout.fq to pipe to stdout'
                         match, listing the position and value of every match.
                         Reads are scanned in full instead of stopping at
                         minhits, so this is slower. Matched and unmatched
-                        outputs are unchanged.
+                        outputs use the same rules. See the README for the
+                        TSV columns and memory use.
     --seqidmap <file>   With --ref: write every reference k-mer and the number
                         of the first reference sequence that contains it
                         (12-byte records: u64 k-mer, u32 number, little-endian)
@@ -356,6 +360,23 @@ fn validate_args(args: &Args) -> io::Result<()> {
         ));
     }
 
+    if args.sharedwith.is_some() && args.fpr.unwrap_or_default() > 0.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Argument error: --sharedwith and --sharedout need exact mode (--fpr 0)",
+        ));
+    }
+
+    if (args.seqidmap.is_some() && args.sharedout.is_some())
+        || ((args.seqidmap.is_some() || args.sharedout.is_some())
+            && (args.profile.is_some() || args.binref2.is_some()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Argument error: --seqidmap and --sharedout each select a separate mode and conflict with --profile and --binref2",
+        ));
+    }
+
     // Validate k-mer size (must fit in 64-bit encoding: 32 bases * 2 bits = 64 bits)
     if let Some(k) = args.k {
         if k > 32 {
@@ -415,5 +436,114 @@ fn validate_args(args: &Args) -> io::Result<()> {
     //     ));
     // }
 
+    validate_output_paths(args)
+}
+
+fn validate_output_paths(args: &Args) -> io::Result<()> {
+    let map_names = args
+        .seqidmap
+        .as_ref()
+        .map(|path| format!("{path}.names.tsv"));
+    let bloom = args.fpr.unwrap_or_default() > 0.0;
+    let index_path = |path: &String| {
+        if bloom {
+            format!("{path}.nkb")
+        } else {
+            path.clone()
+        }
+    };
+    let binref = args.binref.as_ref().map(index_path);
+    let saveref = args.saveref.as_ref().map(index_path);
+    let read_outputs = [
+        ("--outm", args.outm.as_deref()),
+        ("--outu", args.outu.as_deref()),
+        ("--outm2", args.outm2.as_deref()),
+        ("--outu2", args.outu2.as_deref()),
+    ];
+
+    let mut protected = vec![("--ref", args.r#ref.as_deref())];
+    let mut new_outputs = Vec::new();
+    if args.seqidmap.is_some() {
+        new_outputs.push(("--seqidmap", args.seqidmap.as_deref()));
+        new_outputs.push(("--seqidmap names file", map_names.as_deref()));
+    } else {
+        protected.extend([
+            ("--binref", args.binref.as_deref()),
+            ("--subtract", args.subtract.as_deref()),
+            ("--saveref", saveref.as_deref()),
+        ]);
+        if bloom {
+            protected.push(("--binref index", binref.as_deref()));
+        }
+        if args.sharedout.is_some() {
+            protected.push(("--sharedwith", args.sharedwith.as_deref()));
+            new_outputs.push(("--sharedout", args.sharedout.as_deref()));
+        } else {
+            protected.extend([
+                ("--in", args.r#in.as_deref().filter(|path| *path != "-")),
+                ("--in2", args.in2.as_deref()),
+            ]);
+            protected.extend(read_outputs);
+            let second_index = ("--binref2", args.binref2.as_deref());
+            for output in read_outputs
+                .into_iter()
+                .chain([("--saveref", saveref.as_deref())])
+            {
+                reject_path_collision(second_index, output)?;
+            }
+            new_outputs.push(("--profile", args.profile.as_deref()));
+        }
+    }
+
+    for output in new_outputs {
+        for other in &protected {
+            reject_path_collision(output, *other)?;
+        }
+        protected.push(output);
+    }
     Ok(())
+}
+
+fn reject_path_collision(
+    (left_flag, left): (&str, Option<&str>),
+    (right_flag, right): (&str, Option<&str>),
+) -> io::Result<()> {
+    let (Some(left), Some(right)) = (left, right) else {
+        return Ok(());
+    };
+    let (left, right) = (Path::new(left), Path::new(right));
+    let same_inode = match (fs::metadata(left), fs::metadata(right)) {
+        (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+        _ => false,
+    };
+    let same_destination = resolved_destination(left)
+        .zip(resolved_destination(right))
+        .is_some_and(|(left, right)| left == right);
+    if left == right || same_inode || same_destination {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Argument error: {left_flag} and {right_flag} refer to the same file"),
+        ));
+    }
+    Ok(())
+}
+
+fn resolved_destination(path: &Path) -> Option<PathBuf> {
+    let mut path = path.to_path_buf();
+    // A writer can create the missing target of a dangling symlink.
+    for _ in 0..40 {
+        if let Ok(resolved) = fs::canonicalize(&path) {
+            return Some(resolved);
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(target) = fs::read_link(&path) {
+            path = parent.join(target);
+        } else {
+            return Some(fs::canonicalize(parent).ok()?.join(path.file_name()?));
+        }
+    }
+    None
 }

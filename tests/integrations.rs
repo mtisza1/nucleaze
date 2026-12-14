@@ -1484,6 +1484,119 @@ fn test_profile_records_every_hit_without_changing_matches() {
 }
 
 #[test]
+fn test_profile_counts_the_trailing_interleaved_read() {
+    let temp = TempDir::new().unwrap();
+    let reads = temp.path().join("reads.fa");
+    let reference = temp.path().join("ref.fa");
+    let profile = temp.path().join("profile.tsv");
+    let matched = temp.path().join("matched.fa");
+    create_fasta(&reference, &[("ref", "ACGTACGT")]).unwrap();
+    create_fasta(&reads, &[("orphan", "ACGTACGT")]).unwrap();
+
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads)
+        .arg("--ref")
+        .arg(&reference)
+        .arg("--profile")
+        .arg(&profile)
+        .arg("--outm")
+        .arg(&matched)
+        .args(["--interinput", "--k", "3"])
+        .assert()
+        .success();
+
+    let profile = fs::read_to_string(profile).unwrap();
+    assert!(profile.lines().any(|row| row.starts_with("0\t1\torphan\t")));
+    assert_eq!(profile.lines().last(), Some("#total_reads\t1"));
+    assert_eq!(fs::metadata(matched).unwrap().len(), 0);
+}
+
+#[test]
+fn test_incomplete_profile_has_no_success_footer() {
+    let temp = TempDir::new().unwrap();
+    let reads = temp.path().join("reads.fq");
+    let reference = temp.path().join("ref.fa");
+    let profile = temp.path().join("profile.tsv");
+    create_fasta(&reference, &[("ref", "ACGTACGT")]).unwrap();
+    fs::write(&reads, b"@valid\nACGT\n+\nIIII\n@invalid\nACGT\n+\nI\n").unwrap();
+
+    nucleaze_cmd()
+        .arg("--ref")
+        .arg(&reference)
+        .arg("--in")
+        .arg(&reads)
+        .arg("--profile")
+        .arg(&profile)
+        .args(["--k", "3"])
+        .assert()
+        .failure();
+    assert!(!fs::read_to_string(profile).unwrap().contains("#total_reads"));
+}
+
+#[test]
+fn test_profile_output_rejects_path_aliases() {
+    let temp = TempDir::new().unwrap();
+    let reference = temp.path().join("ref.fa");
+    let reads = temp.path().join("reads.fa");
+    let matched = temp.path().join("matched.fa");
+    let link = temp.path().join("alias");
+    create_fasta(&reference, &[("ref", "ACGTACGT")]).unwrap();
+    create_fasta(&reads, &[("read", "ACGTACGT")]).unwrap();
+
+    let run = |profile: &Path, conflicting_flag| {
+        nucleaze_cmd()
+            .arg("--ref")
+            .arg(&reference)
+            .arg("--in")
+            .arg(&reads)
+            .arg("--outm")
+            .arg(&matched)
+            .arg("--profile")
+            .arg(profile)
+            .args(["--k", "3"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "--profile and {conflicting_flag} refer to the same file"
+            )));
+    };
+    run(&matched, "--outm");
+    std::os::unix::fs::symlink("matched.fa", &link).unwrap();
+    run(&link, "--outm");
+    assert!(!matched.exists());
+
+    fs::remove_file(&link).unwrap();
+    fs::hard_link(&reads, &link).unwrap();
+    let input = fs::read(&reads).unwrap();
+    run(&link, "--in");
+    assert_eq!(fs::read(reads).unwrap(), input);
+}
+
+#[test]
+fn test_seqidmap_sidecar_cannot_overwrite_the_reference() {
+    let temp = TempDir::new().unwrap();
+    let map = temp.path().join("map");
+    let reference = temp.path().join("map.names.tsv");
+    create_fasta(&reference, &[("ref", "ACGTACGT")]).unwrap();
+    let input = fs::read(&reference).unwrap();
+
+    nucleaze_cmd()
+        .arg("--ref")
+        .arg(&reference)
+        .arg("--seqidmap")
+        .arg(&map)
+        .args(["--k", "3"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "--seqidmap names file and --ref refer to the same file",
+        ));
+    assert_eq!(fs::read(reference).unwrap(), input);
+    assert!(!map.exists());
+}
+
+#[test]
 fn test_translated_alphabet_matches_through_silent_changes_on_both_strands() {
     let temp = TempDir::new().unwrap();
     let ref_path = temp.path().join("ref.fa");
@@ -1608,6 +1721,43 @@ fn test_translated_alphabet_matches_through_silent_changes_on_both_strands() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("too large for --alphabet aa20"));
+}
+
+#[test]
+fn test_shared_output_preserves_destination_on_input_errors() {
+    let temp = TempDir::new().unwrap();
+    let reference = temp.path().join("ref.fa");
+    let missing = temp.path().join("missing.fa");
+    let malformed = temp.path().join("malformed.fq");
+    let output = temp.path().join("shared.bin");
+    let saved = temp.path().join("saved.bin");
+    create_fasta(&reference, &[("ref", "ACGTACGT")]).unwrap();
+    fs::write(&malformed, b"@valid\nACGT\n+\nIIII\n@invalid\nACGT\n+\nI\n").unwrap();
+    fs::write(&output, b"existing output").unwrap();
+    fs::write(&saved, b"existing index").unwrap();
+
+    for (input, extra_args, error) in [
+        (&missing, &[][..], "missing.fa"),
+        (&malformed, &[][..], "malformed.fq"),
+        (&reference, &["--fpr", "0.01"][..], "need exact mode"),
+    ] {
+        nucleaze_cmd()
+            .arg("--ref")
+            .arg(&reference)
+            .arg("--sharedwith")
+            .arg(input)
+            .arg("--sharedout")
+            .arg(&output)
+            .arg("--saveref")
+            .arg(&saved)
+            .args(["--k", "3"])
+            .args(extra_args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(error));
+        assert_eq!(fs::read(&output).unwrap(), b"existing output");
+        assert_eq!(fs::read(&saved).unwrap(), b"existing index");
+    }
 }
 
 #[test]
@@ -2191,6 +2341,29 @@ fn test_low_complexity_filters_remove_repetitive_index_kmers() {
         .success()
         .stdout(predicate::str::contains("Loaded"))
         .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+}
+
+#[test]
+fn test_invalid_second_index_leaves_primary_save_untouched() {
+    let temp = TempDir::new().unwrap();
+    let reference = temp.path().join("ref.fa");
+    let primary = temp.path().join("primary.bin");
+    let missing = temp.path().join("missing.bin");
+    create_fasta(&reference, &[("ref", "ACGTACGT")]).unwrap();
+    fs::write(&primary, b"existing index").unwrap();
+
+    nucleaze_cmd()
+        .arg("--ref")
+        .arg(reference)
+        .arg("--saveref")
+        .arg(&primary)
+        .arg("--binref2")
+        .arg(missing)
+        .args(["--k", "3", "--k2", "3"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("could not load --binref2"));
+    assert_eq!(fs::read(primary).unwrap(), b"existing index");
 }
 
 #[test]

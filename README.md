@@ -146,10 +146,26 @@ All of these need exact mode (`--fpr` unset or 0), except `--profile`.
 | `--minhits2 <int>` | Minimum hits for the second index (default 1). |
 | `--pairhits2` | `--pairhits` for the second index. |
 | `--pairhits` | Paired input: a pair matches when its two reads' hits add up to `--minhits`, instead of either read reaching it alone. |
-| `--profile <file>` | Write a TSV row for every read with at least one hit, listing the position and value of every hit. Reads are scanned in full, so this is slower. With an amino-acid alphabet each hit also records its reading frame. |
+| `--profile <file>` | Scan reads in full and write a TSV row for every read with at least one hit. See [Profile TSV format](#profile-tsv-format). |
 | `--seqidmap <file>` | With `--ref`: write every reference k-mer with the number of the first reference sequence that contains it, plus `<file>.names.tsv`, then exit. |
 
 With `--saveref`, an index changed by `--subtract`, `--mindistinct` or `--minentropy` is saved in its reduced form, also when it was loaded with `--binref`.
+
+### Profile TSV format
+
+The file starts with a `#nucleaze-profile` metadata line and a column header. A completed file ends with `#total_reads` and the number of reads examined, including reads with no hits and a trailing unpaired read in interleaved input.
+
+| Column | Value |
+|---|---|
+| `read_idx` | Zero-based input position. For separate paired input files, reads are numbered in mate order, alternating between the two files. |
+| `mate` | `0` for single-end input, `1` or `2` for paired input. |
+| `read_id` | The first whitespace-delimited token of the input record ID. |
+| `read_len`, `windows` | Read length in bases and number of valid windows examined, respectively. |
+| `pos` | Comma-separated zero-based starts of hit windows, measured from the left end of the original read on either strand. |
+| `frame` | Comma-separated frames for translated alphabets (`0`–`2` forward, `3`–`5` reverse) and `0` for each wobble hit. The nucleotide profile omits this column. |
+| `kmer` | Comma-separated hexadecimal values. Entries correspond to the same entries in `pos` and, when present, `frame`. |
+
+Parallel chunks can appear out of input order. Use `--order` to emit them in input order. Profiling stores each in-flight chunk's formatted TSV in memory alongside its read data. Memory grows with the number of hits, and `--order` can retain later chunks while it waits for an earlier one. Under `--maxmem`, allow room for these buffers in addition to the index and read data.
 
 ---
 
