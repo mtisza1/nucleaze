@@ -15,7 +15,7 @@ Inspired by [BBDuk](https://archive.jgi.doe.gov/data-and-tools/software-tools/bb
 **Sequence filtration w/ k-mers**:  
 - Reads are compared to reference sequences by matching k-mers.
 - If a read sequence has at least x k-mers also found in reference dataset, it is a match
-  - x is 1 by default, changed with `--minhits <int>`
+  - x is 1 by default, changed with `--minhits <int>`. In exact mode, zero means one.
 
 **Approximate mode w/ Bloom filters**:
 - Uses a Bloom filter to reduce memory usage, with a configurable false-positive rate
@@ -41,6 +41,10 @@ Inspired by [BBDuk](https://archive.jgi.doe.gov/data-and-tools/software-tools/bb
 - Builds a serialized reference k-mer index using Bincode if `--binref <file>` is provided from references provided with `--ref <file>`
 - Uses saved index on subsequent runs if `--binref <file>` is included
 - A saved index records its k, alphabet, `--canonical` setting and the filters applied to it, so `--k` and `--alphabet` can be left out when loading it. See [Saved index files](#saved-index-files)
+
+**Fast exact lookups**:
+- When memory is available and `--maxmem` is unset, an exact-mode index of at least 1,048,576 k-mers gets a small filter after it is loaded or built. Most k-mers of a read are not in the index, and the filter rejects them with one memory access that is requested ahead of time. Results are unchanged, because a k-mer the filter lets through is still checked against the exact index
+- The filter adds 1 to 2 bytes per k-mer of memory (about 0.13 GB for 80 million k-mers) and is not saved with the index
 
 **K-mer alphabets** (exact mode only):
 - `--alphabet nt` (default) matches nucleotide k-mers
@@ -176,7 +180,7 @@ All of these need exact mode (`--fpr` unset or 0), except `--profile`.
 | `--k2 <int>` | K-mer size of the second index. Only needed for an index saved without a header. |
 | `--alphabet2 <name>` | Alphabet of the second index. Only needed for an index saved without a header (default `nt`). |
 | `--indexinfo <file>` | Print the header of a saved index, then exit. |
-| `--minhits2 <int>` | Minimum hits for the second index (default 1). |
+| `--minhits2 <int>` | Minimum hits for the second index (default 1). Zero means one. |
 | `--pairhits2` | `--pairhits` for the second index. |
 | `--pairhits` | Paired input: a pair matches when its two reads' hits add up to `--minhits`, instead of either read reaching it alone. |
 | `--profile <file>` | Scan reads in full and write a TSV row for every read with at least one hit. See [Profile TSV format](#profile-tsv-format). |

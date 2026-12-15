@@ -16,12 +16,120 @@ pub trait KmerStore: Send + Sync {
     fn clear(&mut self);
     fn from_serialized(&mut self, data: Vec<Vec<u64>>);
     fn absorb_shards(&mut self, shards: Vec<FxHashSet<u64>>);
+
+    /// Whether lookups are worth splitting into `prefetch` and `contains_prefetched`.
+    /// When false, `Lookahead` calls `contains` directly.
+    #[inline(always)]
+    fn has_lookahead(&self) -> bool {
+        false
+    }
+
+    /// Start a lookup: ask for the memory it will read and return what
+    /// `contains_prefetched` needs to finish it.
+    #[inline(always)]
+    fn prefetch(&self, _kmer: u64) -> Prehash {
+        0
+    }
+
+    /// Finish a lookup started with `prefetch`. Same answer as `contains`.
+    #[inline(always)]
+    fn contains_prefetched(&self, kmer: u64, _prehash: Prehash) -> bool {
+        self.contains(&kmer)
+    }
 }
 
+/// State carried from `KmerStore::prefetch` to `KmerStore::contains_prefetched`.
+pub type Prehash = u64;
+
+/// The filter in front of a large `HashShards`: a Bloom filter that keeps all the bits
+/// of a k-mer in a single 64-bit word, so a lookup is one hash, one memory read and one
+/// comparison. It never misses a k-mer it was given; it lets a small share of other
+/// k-mers through, which the hash sets then reject.
+struct FrontFilter {
+    words: Vec<AtomicU64>,
+    /// `hash >> shift` is a k-mer's word.
+    shift: u32,
+}
+
+impl FrontFilter {
+    /// A filter for `kmers` k-mers with 8 to 16 bits each: the largest power-of-two
+    /// number of words within 16 bits per k-mer.
+    fn try_new(kmers: usize) -> Option<Self> {
+        let word_count = 1usize << (kmers.max(8) / 4).ilog2();
+        let mut words = Vec::new();
+        words.try_reserve_exact(word_count).ok()?;
+        words.resize_with(word_count, || AtomicU64::new(0));
+        Some(Self {
+            words,
+            shift: 64 - word_count.ilog2(),
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.words.len() * 8
+    }
+
+    /// One multiplication mixes every bit of the k-mer into the high bits, which pick
+    /// the word; folding them down makes the low bits, which pick the bits, as good.
+    #[inline(always)]
+    fn hash(kmer: u64) -> u64 {
+        let h = kmer.wrapping_mul(0x9E3779B97F4A7C15);
+        h ^ (h >> 32)
+    }
+
+    /// The bits a k-mer sets in its word.
+    #[inline(always)]
+    fn bits(hash: u64) -> u64 {
+        (1u64 << (hash & 63))
+            | (1u64 << ((hash >> 6) & 63))
+            | (1u64 << ((hash >> 12) & 63))
+            | (1u64 << ((hash >> 18) & 63))
+    }
+
+    #[inline(always)]
+    fn word(&self, hash: u64) -> &AtomicU64 {
+        // SAFETY: `hash >> shift` keeps log2(len) bits, so it is below `words.len()`.
+        unsafe { self.words.get_unchecked((hash >> self.shift) as usize) }
+    }
+
+    /// Ask for the word `hash` will read.
+    #[inline(always)]
+    fn prefetch(&self, hash: u64) {
+        prefetch_read(self.word(hash) as *const AtomicU64 as *const u8);
+    }
+
+    #[inline(always)]
+    fn insert(&self, hash: u64) {
+        self.word(hash)
+            .fetch_or(Self::bits(hash), AtomicOrdering::Relaxed);
+    }
+
+    #[inline(always)]
+    fn contains(&self, hash: u64) -> bool {
+        let bits = Self::bits(hash);
+        self.word(hash).load(AtomicOrdering::Relaxed) & bits == bits
+    }
+}
+
+/// Exact k-mer set, split into 1024 hash sets by a hash of the k-mer.
+///
+/// A large set does not fit in the CPU caches, so almost every lookup waits on main
+/// memory. Reads from a sample mostly contain k-mers that are *not* in the index, so
+/// `build_front` adds a small filter in front of the sets (`FrontFilter`): a lookup
+/// reads one word of the filter, which can be requested ahead of time (`prefetch`), and
+/// goes on to the hash sets only for the rare k-mer the filter lets through. Answers
+/// stay exact, because the hash sets have the last word.
 pub struct HashShards {
     index: Vec<FxHashSet<u64>>,
     mask: usize,
+    /// Holds every k-mer of `index` (and reports a few more). `None` for a small index
+    /// and whenever k-mers were added since it was built.
+    front: Option<FrontFilter>,
 }
+
+/// Below this many k-mers the hash sets are small enough that a front filter only adds
+/// work.
+const FRONT_MIN_KMERS: usize = 1 << 20;
 
 impl KmerStore for HashShards {
     fn new(_: usize, _: f64) -> Self {
@@ -29,6 +137,7 @@ impl KmerStore for HashShards {
         HashShards {
             index: vec![FxHashSet::default(); num_idx],
             mask: num_idx - 1,
+            front: None,
         }
     }
 
@@ -37,6 +146,29 @@ impl KmerStore for HashShards {
     fn insert(&mut self, kmer: &u64) {
         let idx = self.map(kmer);
         self.index[idx].insert(*kmer);
+        self.front = None;
+    }
+
+    #[inline(always)]
+    fn has_lookahead(&self) -> bool {
+        self.front.is_some()
+    }
+
+    #[inline(always)]
+    fn prefetch(&self, kmer: u64) -> Prehash {
+        let hash = FrontFilter::hash(kmer);
+        if let Some(front) = &self.front {
+            front.prefetch(hash);
+        }
+        hash
+    }
+
+    #[inline(always)]
+    fn contains_prefetched(&self, kmer: u64, hash: Prehash) -> bool {
+        match &self.front {
+            Some(front) => front.contains(hash) && self.in_sets(&kmer),
+            None => self.in_sets(&kmer),
+        }
     }
 
     /// Hash k-mer and return shard index.
@@ -56,8 +188,12 @@ impl KmerStore for HashShards {
     /// Check shard for presence for k-mer.
     #[inline(always)]
     fn contains(&self, kmer: &u64) -> bool {
-        let idx = self.map(kmer);
-        unsafe { self.index.get_unchecked(idx).contains(kmer) }
+        if let Some(front) = &self.front
+            && !front.contains(FrontFilter::hash(*kmer))
+        {
+            return false;
+        }
+        self.in_sets(kmer)
     }
 
     /// Return number of k-mers.
@@ -68,15 +204,18 @@ impl KmerStore for HashShards {
     /// Remove k-mers from index.
     fn clear(&mut self) {
         self.index = vec![FxHashSet::default(); self.mask + 1];
+        self.front = None;
     }
 
     /// Absorb pre-sharded sets directly into the index.
     fn absorb_shards(&mut self, shards: Vec<FxHashSet<u64>>) {
         self.index = shards;
+        self.front = None;
     }
 
     /// Add serialized k-mers to reference index.
     fn from_serialized(&mut self, data: Vec<Vec<u64>>) {
+        self.front = None;
         self.index
             .par_iter_mut()
             .zip(data.into_par_iter())
@@ -91,6 +230,47 @@ impl KmerStore for HashShards {
 }
 
 impl HashShards {
+    /// Look a k-mer up in the hash sets, bypassing the front filter.
+    #[inline(always)]
+    fn in_sets(&self, kmer: &u64) -> bool {
+        let idx = self.map(kmer);
+        unsafe { self.index.get_unchecked(idx).contains(kmer) }
+    }
+
+    /// Build the front filter (see the type's description) once the index is complete.
+    /// Returns its size in bytes, or `None` if the index is small or allocation fails.
+    /// Removing k-mers afterwards keeps the filter valid; adding any drops it.
+    pub fn build_front(&mut self) -> Option<usize> {
+        self.front = None;
+        let kmers = self.count();
+        if kmers < FRONT_MIN_KMERS {
+            return None;
+        }
+        let front = FrontFilter::try_new(kmers)?;
+        self.index.par_iter().for_each(|set| {
+            // Write each k-mer a few steps after asking for its word (see `Lookahead`).
+            let mut queue = [0u64; LOOKAHEAD_DEPTH];
+            let mut filled = 0usize;
+            for (i, &kmer) in set.iter().enumerate() {
+                let slot = i & (LOOKAHEAD_DEPTH - 1);
+                if filled == LOOKAHEAD_DEPTH {
+                    front.insert(queue[slot]);
+                } else {
+                    filled += 1;
+                }
+                let hash = FrontFilter::hash(kmer);
+                front.prefetch(hash);
+                queue[slot] = hash;
+            }
+            for &hash in &queue[..filled] {
+                front.insert(hash);
+            }
+        });
+        let bytes = front.bytes();
+        self.front = Some(front);
+        Some(bytes)
+    }
+
     /// Check that every saved k-mer is in the shard used by lookup.
     pub fn has_valid_shard_layout(&self, shards: &[Vec<u64>]) -> bool {
         shards
@@ -800,6 +980,79 @@ impl Translator {
     }
 }
 
+/// Looks k-mers up a fixed number of steps after they are submitted.
+///
+/// `push` asks the store to fetch the memory a lookup will read and queues the k-mer;
+/// the lookup itself happens `DEPTH` pushes later, when that memory has arrived, so the
+/// waits of neighbouring lookups overlap instead of adding up. Results come out in the
+/// order k-mers went in. With a store that has no use for this (`has_lookahead` false)
+/// every k-mer is looked up at once.
+struct Lookahead<'a, S: KmerStore> {
+    store: &'a S,
+    ahead: bool,
+    /// The `len` slots before `head` (wrapping) are in use.
+    queue: [(u32, u64, Prehash); LOOKAHEAD_DEPTH],
+    head: usize,
+    len: usize,
+}
+
+/// How many lookups are in flight at once. On the 1M-pair benchmark 32 was clearly
+/// faster than 16 and no slower than 64.
+const LOOKAHEAD_DEPTH: usize = 32;
+
+impl<'a, S: KmerStore> Lookahead<'a, S> {
+    #[inline(always)]
+    fn new(store: &'a S) -> Self {
+        Lookahead {
+            store,
+            ahead: store.has_lookahead(),
+            queue: [(0, 0, 0); LOOKAHEAD_DEPTH],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// Submit a k-mer with a caller-chosen `tag`. Returns `(tag, kmer)` of a k-mer that
+    /// this call found in the store: the oldest queued one, or with no lookahead the
+    /// one just given.
+    #[inline(always)]
+    fn push(&mut self, tag: u32, kmer: u64) -> Option<(u32, u64)> {
+        if !self.ahead {
+            return self.store.contains(&kmer).then_some((tag, kmer));
+        }
+        let prehash = self.store.prefetch(kmer);
+        let mut found = None;
+        if self.len == LOOKAHEAD_DEPTH {
+            let (old_tag, old_kmer, old_prehash) = self.queue[self.head];
+            if self.store.contains_prefetched(old_kmer, old_prehash) {
+                found = Some((old_tag, old_kmer));
+            }
+        } else {
+            self.len += 1;
+        }
+        self.queue[self.head] = (tag, kmer, prehash);
+        self.head = (self.head + 1) & (LOOKAHEAD_DEPTH - 1);
+        found
+    }
+
+    /// Look up the oldest queued k-mer. `None` when the queue is empty, otherwise
+    /// `Some(found)` where `found` is `(tag, kmer)` if the k-mer is in the store.
+    #[inline(always)]
+    fn pop(&mut self) -> Option<Option<(u32, u64)>> {
+        if self.len == 0 {
+            return None;
+        }
+        let idx = (self.head + LOOKAHEAD_DEPTH - self.len) & (LOOKAHEAD_DEPTH - 1);
+        self.len -= 1;
+        let (tag, kmer, prehash) = self.queue[idx];
+        Some(
+            self.store
+                .contains_prefetched(kmer, prehash)
+                .then_some((tag, kmer)),
+        )
+    }
+}
+
 /// K-mer encoding, storage, and sequence processing operations
 pub struct KmerProcessor<S: KmerStore> {
     pub k: usize,
@@ -913,140 +1166,17 @@ impl<S: KmerStore> KmerProcessor<S> {
         }
     }
 
-    /// Check if a read has enough matching k-mers against the reference.
-    pub fn process_read(&self, seq: &[u8]) -> bool {
-        if let Some(translator) = &self.translator {
-            let mut hits = 0u8;
-            translator.for_each_kmer(seq, |_, _, kmer| {
-                if self.contains_kmer(&kmer) {
-                    hits += 1;
-                }
-                hits < self.threshold
-            });
-            return hits >= self.threshold;
-        }
-
-        if seq.len() < self.k {
-            return false;
-        }
-
-        let mut hits = 0;
-        let mut kmer = 0;
-        let mut rc_kmer = 0;
-        let mut valid = 0;
-
-        for &base in seq {
-            match encode(base) {
-                Some(base) => {
-                    kmer = ((kmer << 2) | base) & self.k_cap;
-
-                    // Update rc kmer: (rc >> 2) | (complement << shift)
-                    let rc_base = base ^ 0b11; // Inverse of bits (A -> T)
-                    rc_kmer = (rc_kmer >> 2) | (rc_base << (2 * (self.k - 1)));
-
-                    valid += 1;
-
-                    if valid >= self.k {
-                        let is_hit = if self.use_canonical {
-                            self.contains_kmer(&std::cmp::min(kmer, rc_kmer))
-                        } else {
-                            self.contains_kmer(&kmer)
-                        };
-
-                        if is_hit {
-                            hits += 1;
-                            if hits >= self.threshold {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                None => {
-                    valid = 0;
-                    kmer = 0;
-                    rc_kmer = 0;
-                }
-            }
-        }
-
-        false
-    }
-
-    /// Count a read's matching k-mer windows, stopping once the count reaches the
-    /// threshold. The result is `min(hits, threshold)`, so `hit_count(seq) >= threshold`
-    /// is exactly `process_read(seq)`. Used by `--pairhits`, which adds the counts of the
-    /// two reads of a pair: capping loses nothing, because a read that reaches the
-    /// threshold on its own already makes the pair match.
-    pub fn hit_count(&self, seq: &[u8]) -> u8 {
-        let mut hits = 0u8;
-        if let Some(translator) = &self.translator {
-            translator.for_each_kmer(seq, |_, _, kmer| {
-                if self.contains_kmer(&kmer) {
-                    hits += 1;
-                }
-                hits < self.threshold
-            });
-            return hits;
-        }
-
-        if seq.len() < self.k {
-            return 0;
-        }
-
-        let mut kmer = 0;
-        let mut rc_kmer = 0;
-        let mut valid = 0;
-
-        for &base in seq {
-            match encode(base) {
-                Some(base) => {
-                    kmer = ((kmer << 2) | base) & self.k_cap;
-                    let rc_base = base ^ 0b11;
-                    rc_kmer = (rc_kmer >> 2) | (rc_base << (2 * (self.k - 1)));
-                    valid += 1;
-
-                    if valid >= self.k {
-                        let is_hit = if self.use_canonical {
-                            self.contains_kmer(&std::cmp::min(kmer, rc_kmer))
-                        } else {
-                            self.contains_kmer(&kmer)
-                        };
-                        if is_hit {
-                            hits += 1;
-                            if hits >= self.threshold {
-                                return hits;
-                            }
-                        }
-                    }
-                }
-                None => {
-                    valid = 0;
-                    kmer = 0;
-                    rc_kmer = 0;
-                }
-            }
-        }
-
-        hits
-    }
-
-    /// Record every matching k-mer window in a read, without stopping at the threshold.
-    /// Appends `(window start, queried k-mer)` to `hits` in read order and returns the
-    /// number of valid windows examined. Used by `--profile`.
-    ///
-    /// With an amino-acid alphabet the first value is `start << 3 | frame`, where frames
-    /// 0-2 read the sequence forwards and 3-5 read its reverse complement.
-    pub fn profile_read(&self, seq: &[u8], hits: &mut Vec<(u32, u64)>) -> u32 {
-        let mut windows = 0u32;
+    /// Call `window(tag, kmer)` for every k-mer window of a read, in read order, with the
+    /// k-mer in the form the index stores; `window` returns false to stop. For
+    /// nucleotide k-mers `tag` is the window's first base; for other alphabets it is
+    /// `start << 3 | frame` (see `Translator::for_each_kmer`).
+    #[inline(always)]
+    fn for_each_window<F: FnMut(u32, u64) -> bool>(&self, seq: &[u8], mut window: F) {
         if let Some(translator) = &self.translator {
             translator.for_each_kmer(seq, |start, frame, kmer| {
-                windows += 1;
-                if self.contains_kmer(&kmer) {
-                    hits.push(((start << 3) | frame as u32, kmer));
-                }
-                true
+                window((start << 3) | frame as u32, kmer)
             });
-            return windows;
+            return;
         }
 
         let mut kmer = 0u64;
@@ -1062,14 +1192,13 @@ impl<S: KmerStore> KmerProcessor<S> {
                     valid += 1;
 
                     if valid >= self.k {
-                        windows += 1;
                         let query = if self.use_canonical {
                             std::cmp::min(kmer, rc_kmer)
                         } else {
                             kmer
                         };
-                        if self.contains_kmer(&query) {
-                            hits.push(((i + 1 - self.k) as u32, query));
+                        if !window((i + 1 - self.k) as u32, query) {
+                            return;
                         }
                     }
                 }
@@ -1080,8 +1209,64 @@ impl<S: KmerStore> KmerProcessor<S> {
                 }
             }
         }
+    }
 
+    /// Call `hit(tag, kmer)` for every window of a read whose k-mer is in the index, in
+    /// read order, until `hit` returns false. Returns the number of windows looked up or
+    /// queued before stopping.
+    #[inline(always)]
+    fn for_each_hit<F: FnMut(u32, u64) -> bool>(&self, seq: &[u8], mut hit: F) -> u32 {
+        let mut lookups = Lookahead::new(&self.ref_kmers);
+        let mut windows = 0u32;
+        let mut go_on = true;
+        self.for_each_window(seq, |tag, kmer| {
+            windows += 1;
+            if let Some((tag, kmer)) = lookups.push(tag, kmer) {
+                go_on = hit(tag, kmer);
+            }
+            go_on
+        });
+        while go_on {
+            match lookups.pop() {
+                None => break,
+                Some(Some((tag, kmer))) => go_on = hit(tag, kmer),
+                Some(None) => {}
+            }
+        }
         windows
+    }
+
+    /// Check if a read has enough matching k-mers against the reference.
+    pub fn process_read(&self, seq: &[u8]) -> bool {
+        self.hit_count(seq) >= self.threshold.max(1)
+    }
+
+    /// Count matching windows up to the effective threshold, `max(threshold, 1)`.
+    /// Reaching this threshold gives the same decision as `process_read`. Capping
+    /// preserves the result for `--pairhits` because either read can meet the pair's
+    /// threshold on its own.
+    pub fn hit_count(&self, seq: &[u8]) -> u8 {
+        // A threshold of 0 still needs one hit.
+        let enough = self.threshold.max(1);
+        let mut hits = 0u8;
+        self.for_each_hit(seq, |_, _| {
+            hits += 1;
+            hits < enough
+        });
+        hits
+    }
+
+    /// Record every matching k-mer window in a read, without stopping at the threshold.
+    /// Appends `(window start, queried k-mer)` to `hits` in read order and returns the
+    /// number of valid windows examined. Used by `--profile`.
+    ///
+    /// With an amino-acid alphabet the first value is `start << 3 | frame`, where frames
+    /// 0-2 read the sequence forwards and 3-5 read its reverse complement.
+    pub fn profile_read(&self, seq: &[u8], hits: &mut Vec<(u32, u64)>) -> u32 {
+        self.for_each_hit(seq, |tag, kmer| {
+            hits.push((tag, kmer));
+            true
+        })
     }
 
     // KmerProcessor wrapper for KmerStore::stage().
@@ -1900,6 +2085,30 @@ mod tests {
     }
 
     #[test]
+    fn zero_threshold_requires_one_exact_hit() {
+        let mut processor = KmerProcessor::new(2, 0, false, HashShards::new(0, 0.0));
+        processor.insert_kmer(&1); // AC
+        assert!(!processor.process_read(b"CCC"));
+        assert_eq!(processor.hit_count(b"CCC"), 0);
+
+        // CA misses, then AC hits twice. The count stops at the first hit.
+        assert!(processor.process_read(b"CACAC"));
+        assert_eq!(processor.hit_count(b"CACAC"), 1);
+    }
+
+    #[test]
+    fn zero_threshold_requires_one_translated_hit() {
+        let mut processor = hash_processor(1, 0, false).with_alphabet(Alphabet::Aa20);
+        add_hash_references(&mut processor, &[b"ATG"]);
+        assert!(!processor.process_read(b"CCCCCC"));
+        assert_eq!(processor.hit_count(b"CCCCCC"), 0);
+
+        // The leading CCC misses before ATG hits in the forward frame.
+        assert!(processor.process_read(b"CCCATG"));
+        assert_eq!(processor.hit_count(b"CCCATG"), 1);
+    }
+
+    #[test]
     fn hit_count_is_the_hit_total_capped_at_the_threshold() {
         // Reference AAACCC has the 3-mers AAA, AAC, ACC, CCC.
         let reference: &[u8] = b"AAACCC";
@@ -2460,5 +2669,196 @@ mod translation_tests {
 
         let unrelated = random_dna(150, 99, 0);
         assert!(!processor.process_read(&unrelated));
+    }
+}
+
+#[cfg(test)]
+mod front_tests {
+    use super::*;
+
+    /// Repeatable pseudo-random numbers (splitmix64).
+    fn numbers(seed: u64) -> impl Iterator<Item = u64> {
+        let mut state = seed;
+        std::iter::repeat_with(move || {
+            state = state.wrapping_add(0x9E3779B97F4A7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+            z ^ (z >> 31)
+        })
+    }
+
+    fn dna(len: usize, seed: u64, n_every: usize) -> Vec<u8> {
+        numbers(seed)
+            .take(len)
+            .enumerate()
+            .map(|(i, value)| {
+                if n_every > 0 && i % n_every == n_every - 1 {
+                    b'N'
+                } else {
+                    b"ACGT"[(value >> 40) as usize % 4]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_small_index_gets_no_front_filter() {
+        let mut shards = HashShards::new(0, 0.0);
+        for kmer in numbers(1).take(1000) {
+            shards.insert(&kmer);
+        }
+        assert_eq!(shards.build_front(), None);
+        assert!(!shards.has_lookahead());
+    }
+
+    #[test]
+    fn the_front_filter_never_changes_an_answer() {
+        let present: Vec<u64> = numbers(1).take(FRONT_MIN_KMERS + 50_000).collect();
+        let mut shards = HashShards::new(0, 0.0);
+        for kmer in &present {
+            shards.insert(kmer);
+        }
+        // 8 to 16 bits per k-mer.
+        let bytes = shards
+            .build_front()
+            .expect("large index gets a front filter");
+        assert!((present.len()..=2 * present.len()).contains(&bytes));
+        assert!(shards.has_lookahead());
+
+        // No k-mer of the index is lost, by either way of looking up.
+        assert!(present.iter().all(|kmer| shards.contains(kmer)));
+        assert!(
+            present
+                .iter()
+                .all(|&kmer| shards.contains_prefetched(kmer, shards.prefetch(kmer)))
+        );
+        // The filter lets some absent k-mers through; the hash sets still reject them.
+        let absent: Vec<u64> = numbers(2).take(200_000).collect();
+        let front = shards.front.as_ref().unwrap();
+        let let_through = absent
+            .iter()
+            .filter(|&&kmer| front.contains(FrontFilter::hash(kmer)))
+            .count();
+        assert!(
+            let_through > 0 && let_through < absent.len() / 50,
+            "{let_through}"
+        );
+        assert!(absent.iter().all(|kmer| !shards.contains(kmer)));
+        assert!(
+            absent
+                .iter()
+                .all(|&kmer| !shards.contains_prefetched(kmer, shards.prefetch(kmer)))
+        );
+
+        // Removing keeps the filter and stays exact; adding drops the filter.
+        assert!(shards.remove(&present[0]));
+        assert!(shards.has_lookahead() && !shards.contains(&present[0]));
+        shards.insert(&absent[0]);
+        assert!(!shards.has_lookahead() && shards.contains(&absent[0]));
+    }
+
+    #[test]
+    fn lookahead_returns_hits_in_the_order_kmers_went_in() {
+        let mut shards = HashShards::new(0, 0.0);
+        let present: Vec<u64> = numbers(3).take(FRONT_MIN_KMERS).collect();
+        for kmer in &present {
+            shards.insert(kmer);
+        }
+        shards.build_front();
+
+        // Every third submitted k-mer is in the index; more are submitted than the
+        // queue holds, so hits come back from both `push` and `pop`.
+        let absent: Vec<u64> = numbers(4).take(200).collect();
+        let submitted: Vec<u64> = (0..100)
+            .map(|i| if i % 3 == 0 { present[i] } else { absent[i] })
+            .collect();
+        let mut lookups = Lookahead::new(&shards);
+        let mut found = Vec::new();
+        for (tag, &kmer) in submitted.iter().enumerate() {
+            found.extend(lookups.push(tag as u32, kmer));
+        }
+        assert!(!found.is_empty() && found.len() < 34);
+        while let Some(result) = lookups.pop() {
+            found.extend(result);
+        }
+        let expected: Vec<(u32, u64)> = (0..100)
+            .step_by(3)
+            .map(|i| (i as u32, present[i]))
+            .collect();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn reads_score_the_same_with_and_without_the_front_filter() {
+        for (alphabet, k) in [
+            (Alphabet::Nt, 15),
+            (Alphabet::Aa20, 6),
+            (Alphabet::Murphy10, 7),
+            (Alphabet::Wobble, 7),
+        ] {
+            let reference = dna(2_000, 7, 0);
+            let mut reads = vec![
+                reference[100..250].to_vec(),
+                reference[1_800..].to_vec(),
+                dna(150, 8, 0),
+                dna(150, 9, 40),
+                reference[..10].to_vec(),
+                Vec::new(),
+            ];
+            // A read from the reference with a base outside ACGT every 50 bases.
+            let mut interrupted = reference[500..800].to_vec();
+            interrupted
+                .iter_mut()
+                .skip(49)
+                .step_by(50)
+                .for_each(|b| *b = b'N');
+            reads.push(interrupted);
+
+            let score = |processor: &KmerProcessor<HashShards>| {
+                reads
+                    .iter()
+                    .map(|read| {
+                        let mut hits = Vec::new();
+                        let windows = processor.profile_read(read, &mut hits);
+                        (
+                            processor.process_read(read),
+                            processor.hit_count(read),
+                            windows,
+                            hits,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            for threshold in [1u8, 3, 40] {
+                let mut processor = KmerProcessor::new(k, threshold, true, HashShards::new(0, 0.0))
+                    .with_alphabet(alphabet);
+                let mut staged = vec![Vec::new(); 1024];
+                processor.process_ref(&reference, &mut staged);
+                // Filler k-mers of the right width make the index large enough.
+                let cap = (1u64 << (alphabet.bits() as usize * k)) - 1;
+                for kmer in staged.into_iter().flatten().chain(
+                    numbers(10)
+                        .map(|value| value & cap)
+                        .take(FRONT_MIN_KMERS + 1_000),
+                ) {
+                    processor.ref_kmers.insert(&kmer);
+                }
+
+                let plain = score(&processor);
+                assert!(processor.ref_kmers.build_front().is_some());
+                let with_front = score(&processor);
+                assert_eq!(
+                    plain,
+                    with_front,
+                    "{} threshold {threshold}",
+                    alphabet.name()
+                );
+                // The reads from the reference do match, so the comparison is not empty.
+                assert!(plain[0].0 || threshold == 40, "{}", alphabet.name());
+                assert!(!plain[0].3.is_empty());
+            }
+        }
     }
 }

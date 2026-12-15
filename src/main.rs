@@ -117,14 +117,15 @@ SECOND INDEX
     --k2 <int>          K-mer size of the second index. Only needed for an
                         index saved by an older nucleaze, which has no header.
     --alphabet2 nt      Alphabet of the second index; as for --k2.
-    --minhits2 1        Minimum matches for the second index.
+    --minhits2 1        Minimum matches for the second index. Zero means one.
     --pairhits2         --pairhits for the second index.
 
 MEMORY & PERFORMANCE PARAMETERS
     --k 21              (-k) K-mer size (number of bases per k-mer). Ranges
                         from 1-31, larger k-mers will have less matches.
     --minhits 1         Minimum number of k-mer matches a read sequence must
-                        have to be considered a match.
+                        have to be considered a match. In exact mode, zero
+                        means one.
     --threads auto      (-t) Number of threads to use for parallel processing.
                         Program will use all available threads by default.
     --maxmem auto       (-m) Maximum memory to use, in human readable format.
