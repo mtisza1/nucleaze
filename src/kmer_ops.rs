@@ -54,14 +54,15 @@ struct FrontFilter {
 impl FrontFilter {
     /// A filter for `kmers` k-mers with 8 to 16 bits each: the largest power-of-two
     /// number of words within 16 bits per k-mer.
-    fn new(kmers: usize) -> Self {
-        let words = 1usize << (kmers.max(8) / 4).ilog2();
-        let raw: Vec<u64> = vec![0u64; words];
-        FrontFilter {
-            // SAFETY: AtomicU64 has the same size, alignment, and bit validity as u64.
-            words: unsafe { std::mem::transmute::<Vec<u64>, Vec<AtomicU64>>(raw) },
-            shift: 64 - words.ilog2(),
-        }
+    fn try_new(kmers: usize) -> Option<Self> {
+        let word_count = 1usize << (kmers.max(8) / 4).ilog2();
+        let mut words = Vec::new();
+        words.try_reserve_exact(word_count).ok()?;
+        words.resize_with(word_count, || AtomicU64::new(0));
+        Some(Self {
+            words,
+            shift: 64 - word_count.ilog2(),
+        })
     }
 
     fn bytes(&self) -> usize {
@@ -237,15 +238,15 @@ impl HashShards {
     }
 
     /// Build the front filter (see the type's description) once the index is complete.
-    /// Returns its size in bytes, or `None` when the index is too small to gain from one.
+    /// Returns its size in bytes, or `None` if the index is small or allocation fails.
     /// Removing k-mers afterwards keeps the filter valid; adding any drops it.
     pub fn build_front(&mut self) -> Option<usize> {
+        self.front = None;
         let kmers = self.count();
         if kmers < FRONT_MIN_KMERS {
-            self.front = None;
             return None;
         }
-        let front = FrontFilter::new(kmers);
+        let front = FrontFilter::try_new(kmers)?;
         self.index.par_iter().for_each(|set| {
             // Write each k-mer a few steps after asking for its word (see `Lookahead`).
             let mut queue = [0u64; LOOKAHEAD_DEPTH];
@@ -1240,11 +1241,10 @@ impl<S: KmerStore> KmerProcessor<S> {
         self.hit_count(seq) >= self.threshold.max(1)
     }
 
-    /// Count a read's matching k-mer windows, stopping once the count reaches the
-    /// threshold. The result is `min(hits, threshold)`, so `hit_count(seq) >= threshold`
-    /// is exactly `process_read(seq)`. Used by `--pairhits`, which adds the counts of the
-    /// two reads of a pair: capping loses nothing, because a read that reaches the
-    /// threshold on its own already makes the pair match.
+    /// Count matching windows up to the effective threshold, `max(threshold, 1)`.
+    /// Reaching this threshold gives the same decision as `process_read`. Capping
+    /// preserves the result for `--pairhits` because either read can meet the pair's
+    /// threshold on its own.
     pub fn hit_count(&self, seq: &[u8]) -> u8 {
         // A threshold of 0 still needs one hit.
         let enough = self.threshold.max(1);
@@ -2082,6 +2082,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn zero_threshold_requires_one_exact_hit() {
+        let mut processor = KmerProcessor::new(2, 0, false, HashShards::new(0, 0.0));
+        processor.insert_kmer(&1); // AC
+        assert!(!processor.process_read(b"CCC"));
+        assert_eq!(processor.hit_count(b"CCC"), 0);
+
+        // CA misses, then AC hits twice. The count stops at the first hit.
+        assert!(processor.process_read(b"CACAC"));
+        assert_eq!(processor.hit_count(b"CACAC"), 1);
     }
 
     #[test]
