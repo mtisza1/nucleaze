@@ -38,7 +38,13 @@ INPUT PARAMETERS
     --binref <file>     (-b) Binary file containing serialized k-mer index,
                         increases performance. Nucleaze makes this
                         automatically based on '--ref' file if '--saveref'
-                        <file> is provided.
+                        <file> is provided. A saved index records its k,
+                        alphabet, --canonical setting and the filters applied
+                        to it, so --k and --alphabet can be left out; if given
+                        they must agree with the index.
+    --indexinfo <file>  Print what a saved index records about itself (k,
+                        alphabet, number of k-mers, reference, filters), then
+                        exit.
 
 OUTPUT PARAMETERS: use 'stdout.fa / stdout.fq to pipe to stdout'
     --outm <file>       Output file for reads that have >= minhits k-mer 
@@ -104,10 +110,11 @@ SECOND INDEX
     --binref2 <file>    A second saved index (built earlier with --saveref).
                         A read matches when either index matches it, so a
                         nucleotide or wobble screen can run together with a
-                        translated one. Needs --k2. Not with --profile or
-                        --fpr. --canonical applies to both indexes.
-    --k2 <int>          K-mer size of the second index.
-    --alphabet2 nt      Alphabet of the second index.
+                        translated one. Not with --profile or --fpr. Each
+                        index uses the --canonical setting it records.
+    --k2 <int>          K-mer size of the second index. Only needed for an
+                        index saved by an older nucleaze, which has no header.
+    --alphabet2 nt      Alphabet of the second index; as for --k2.
     --minhits2 1        Minimum matches for the second index.
     --pairhits2         --pairhits for the second index.
 
@@ -263,12 +270,27 @@ struct Args {
     /// --pairhits for the second index
     #[arg(long)]
     pairhits2: bool,
+
+    /// Print the header of a saved index, then exit
+    #[arg(long)]
+    indexinfo: Option<String>,
 }
 
 fn main() -> io::Result<()> {
     let start_time = Instant::now();
 
     let args = Args::parse();
+
+    if let Some(path) = &args.indexinfo {
+        match core::index_info(path) {
+            Ok(info) => print!("{info}"),
+            Err(reason) => {
+                eprintln!("Error: cannot read index {path}: {reason}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
 
     let version = env!("CARGO_PKG_VERSION");
     let user_args: Vec<String> = env::args().skip(1).collect();

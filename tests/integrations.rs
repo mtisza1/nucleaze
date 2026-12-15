@@ -1,5 +1,7 @@
 use assert_cmd::Command;
-use bincode::{config, decode_from_std_read};
+use bincode::{config, encode_into_std_write};
+use nucleaze::index_file::{read_header, read_kmers};
+use nucleaze::kmer_ops::Alphabet;
 use predicates::prelude::*;
 use std::fs::{self, File};
 use std::io::{BufReader, Write};
@@ -625,27 +627,19 @@ fn test_metadata_kmer_functional() {
         .assert()
         .success();
 
-    let f = File::open(&saveref_path).unwrap();
-    let mut reader = BufReader::new(f);
-
-    let ref_kmers: Vec<Vec<u64>> =
-        decode_from_std_read(&mut reader, config::standard().with_fixed_int_encoding()).unwrap();
-
-    // k is recorded in the index as a sentinel "k-mer" equal to `u64::MAX ^ k`,
-    // stored in the same shards as real k-mers. Real k-mers are 2-bit packed into
-    // the low 2*k bits, so for k <= 31 the sentinel's high bits keep it disjoint
-    // from every real k-mer and no collision is possible. The docs advertise k in
-    // 1..=31, but the CLI only rejects k > 32, so k == 32 is accepted in code; at
-    // k == 32 a real k-mer spans all 64 bits and could in principle equal the
-    // sentinel — a remote collision the scheme does not currently guard against.
-    let size_metadata = u64::MAX ^ k as u64;
-    // The sentinel is hashed into one of the index shards, so search all shards
-    // rather than assuming it lands in a specific one.
-    assert!(
-        ref_kmers.iter().any(|shard| shard.contains(&size_metadata)),
-        "saved index should contain the k={} metadata sentinel",
-        k
-    );
+    // The file starts with a header that records k, and holds only real k-mers:
+    // ACGTACGTACGT has four different 5-mers.
+    let mut reader = BufReader::new(File::open(&saveref_path).unwrap());
+    let header = read_header(&mut reader)
+        .unwrap()
+        .expect("index has a header");
+    assert_eq!(header.k, k as usize);
+    assert_eq!(header.alphabet, Alphabet::Nt);
+    assert!(!header.canonical);
+    assert_eq!(header.kmers, 4);
+    assert_eq!(header.reference, "ref.fa");
+    let kmers = read_kmers(&mut reader).unwrap();
+    assert_eq!(kmers.iter().map(Vec::len).sum::<usize>(), 4);
 
     nucleaze_cmd()
         .arg("--in")
@@ -655,13 +649,325 @@ fn test_metadata_kmer_functional() {
         .arg("--outu")
         .arg(&unmatched_path)
         .arg("--k")
-        .arg("6".to_string()) // saved index carries the k=5 sentinel
+        .arg("6".to_string()) // the saved index records k=5
         .arg("--binref")
         .arg(&saveref_path)
         // No --ref fallback: the k=6 request rejects the k=5 index, and with no
         // reference to rebuild from the run must fail.
         .assert()
-        .failure();
+        .failure()
+        .stderr(predicate::str::contains(
+            "it holds nt k-mers with k=5, but nt k=6 was asked for",
+        ));
+}
+
+/// Write an index the way nucleaze did before the file header existed: the shards alone,
+/// with the marker value for k and the alphabet among the k-mers.
+fn write_legacy_index(path: &Path, kmers: &[u64], alphabet: Alphabet, k: usize) {
+    let mut shards: Vec<Vec<u64>> = vec![Vec::new(); 1024];
+    for &kmer in kmers.iter().chain([&alphabet.sentinel(k)]) {
+        shards[((kmer ^ (kmer >> 12)) & 1023) as usize].push(kmer);
+    }
+    let mut file = File::create(path).unwrap();
+    encode_into_std_write(
+        &shards,
+        &mut file,
+        config::standard().with_fixed_int_encoding(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_saved_index_supplies_k_alphabet_and_canonical() {
+    let temp = TempDir::new().unwrap();
+    let gene_ref = temp.path().join("gene.fa");
+    let nt_ref = temp.path().join("nt.fa");
+    let reads_path = temp.path().join("reads.fq");
+    let aa_index = temp.path().join("aa.bin");
+    let nt_index = temp.path().join("nt.bin");
+
+    // M A K W D E R H I, and a read with one silent change (GCT -> GCC).
+    create_fasta(&gene_ref, &[("gene", "ATGGCTAAATGGGATGAACGTCATATT")]).unwrap();
+    create_fasta(&nt_ref, &[("nt", "TCGATCGGCTAAGCTTAGGCATCGATGC")]).unwrap();
+    create_fastq(
+        &reads_path,
+        &[
+            ("by_aa", "ATGGCCAAATGGGATGAACGTCATATT", &"I".repeat(27)),
+            // Reverse complement of the first 20 bases of the nucleotide reference.
+            ("by_nt_rc", "GCCTAAGCTTAGCCGATCGA", &"I".repeat(20)),
+        ],
+    )
+    .unwrap();
+
+    let build = |reference: &Path, index: &Path, settings: &[&str]| {
+        nucleaze_cmd()
+            .arg("--ref")
+            .arg(reference)
+            .arg("--saveref")
+            .arg(index)
+            .arg("--in")
+            .arg(&reads_path)
+            .args(settings)
+            .assert()
+            .success();
+    };
+    build(&gene_ref, &aa_index, &["--k", "7", "--alphabet", "aa20"]);
+    build(&nt_ref, &nt_index, &["--k", "12", "--canonical"]);
+
+    // Neither run names k, the alphabet or --canonical: the indexes do.
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--binref")
+        .arg(&aa_index)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Index: aa20 k=7, built from gene.fa",
+        ))
+        .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--binref")
+        .arg(&nt_index)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Index: nt k=12 canonical"))
+        .stdout(predicate::str::contains("so canonical k-mers are used"))
+        .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+
+    // As a pair of indexes, again without --k2 or --alphabet2.
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--binref")
+        .arg(&nt_index)
+        .arg("--binref2")
+        .arg(&aa_index)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t2 reads"));
+
+    // An index built without --canonical cannot serve a --canonical run.
+    let plain_index = temp.path().join("plain.bin");
+    build(&nt_ref, &plain_index, &["--k", "12"]);
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--binref")
+        .arg(&plain_index)
+        .arg("--canonical")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("it was built without --canonical"));
+}
+
+#[test]
+fn test_index_header_records_the_filters_applied() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let host_path = temp.path().join("host.fa");
+    let shared_path = temp.path().join("shared.bin");
+    let index_path = temp.path().join("index.bin");
+    let reduced_path = temp.path().join("reduced.bin");
+
+    // Five A's give the single-letter 5-mer AAAAA; the rest is as in the --sharedwith test,
+    // where the host shares two canonical 5-mers with the reference.
+    create_fasta(&ref_path, &[("ref", "ACGTTGCAAGGCTA"), ("polya", "AAAAA")]).unwrap();
+    create_fasta(&host_path, &[("h1", "GGAACGTGG"), ("h2", "TTGGCTATT")]).unwrap();
+
+    nucleaze_cmd()
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("--saveref")
+        .arg(&index_path)
+        .arg("--sharedwith")
+        .arg(&host_path)
+        .arg("--sharedout")
+        .arg(&shared_path)
+        .args(["--k", "5", "--canonical"])
+        .assert()
+        .success();
+    let header_of = |path: &Path| {
+        read_header(&mut BufReader::new(File::open(path).unwrap()))
+            .unwrap()
+            .expect("index has a header")
+    };
+    let built = header_of(&index_path);
+    assert_eq!(
+        (built.kmers, built.subtracted, built.min_distinct),
+        (10, 0, 0)
+    );
+    assert!(built.canonical && built.subtract_files.is_empty());
+
+    // Filters applied to a loaded index are added to what it already records.
+    let filter = |extra: &[&str]| {
+        let mut cmd = nucleaze_cmd();
+        cmd.arg("--binref")
+            .arg(&index_path)
+            .arg("--saveref")
+            .arg(&reduced_path)
+            .arg("--sharedwith")
+            .arg(&host_path)
+            .arg("--sharedout")
+            .arg(temp.path().join("unused.bin"))
+            .args(extra);
+        cmd.assert().success()
+    };
+    filter(&[
+        "--subtract",
+        shared_path.to_str().unwrap(),
+        "--mindistinct",
+        "2",
+    ]);
+    let reduced = header_of(&reduced_path);
+    assert_eq!(reduced.kmers, 7);
+    assert_eq!(reduced.subtracted, 2);
+    assert_eq!(reduced.subtract_files, ["shared.bin"]);
+    assert_eq!(reduced.min_distinct, 2);
+    assert_eq!(reduced.low_complexity_removed, 1);
+    assert_eq!(reduced.reference, "ref.fa");
+
+    nucleaze_cmd()
+        .arg("--indexinfo")
+        .arg(&reduced_path)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "alphabet=nt\nk=5\ncanonical=true\nkmers=7\n",
+        ))
+        .stdout(predicate::str::contains(
+            "subtract_file=shared.bin\nmin_distinct=2\n",
+        ));
+
+    // A run that changes nothing leaves the saved file alone.
+    fs::remove_file(&reduced_path).unwrap();
+    filter(&[]);
+    assert!(!reduced_path.exists());
+}
+
+#[test]
+fn test_index_saved_before_headers_still_loads() {
+    let temp = TempDir::new().unwrap();
+    let reads_path = temp.path().join("reads.fq");
+    let legacy_path = temp.path().join("legacy.bin");
+    let upgraded_path = temp.path().join("upgraded.bin");
+
+    // ACGTA = 0b00_01_10_11_00.
+    write_legacy_index(&legacy_path, &[0x6c], Alphabet::Nt, 5);
+    create_fastq(
+        &reads_path,
+        &[
+            ("hit", "GGACGTAGG", "IIIIIIIII"),
+            ("miss", "GGGGGGGGG", "IIIIIIIII"),
+        ],
+    )
+    .unwrap();
+
+    let run = |index: &Path, extra: &[&str]| {
+        let mut cmd = nucleaze_cmd();
+        cmd.arg("--in")
+            .arg(&reads_path)
+            .arg("--binref")
+            .arg(index)
+            .args(extra);
+        cmd.assert()
+    };
+    run(&legacy_path, &["--k", "5"])
+        .success()
+        .stdout(predicate::str::contains("Loaded 1 k-mer(s)"))
+        .stdout(predicate::str::contains("Index has no header"))
+        .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+    // Without a header the index cannot say what it is.
+    run(&legacy_path, &["--k", "6"])
+        .failure()
+        .stderr(predicate::str::contains(
+            "it has no header and is not marked as nt k=6",
+        ));
+    run(&legacy_path, &[])
+        .failure()
+        .stderr(predicate::str::contains("is not marked as nt k=21"));
+    nucleaze_cmd()
+        .arg("--indexinfo")
+        .arg(&legacy_path)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No header"));
+
+    // Saving to a new path adds the header; the old file is untouched.
+    let before = fs::read(&legacy_path).unwrap();
+    run(
+        &legacy_path,
+        &["--k", "5", "--saveref", upgraded_path.to_str().unwrap()],
+    )
+    .success();
+    assert_eq!(fs::read(&legacy_path).unwrap(), before);
+    run(&upgraded_path, &[])
+        .success()
+        .stdout(predicate::str::contains("Index: nt k=5"))
+        .stdout(predicate::str::contains("Loaded 1 k-mer(s)"))
+        .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+
+    // As a second index, an older file still needs --k2.
+    run(
+        &upgraded_path,
+        &["--binref2", legacy_path.to_str().unwrap()],
+    )
+    .failure()
+    .stderr(predicate::str::contains("--binref2 needs --k2"));
+    run(
+        &upgraded_path,
+        &["--binref2", legacy_path.to_str().unwrap(), "--k2", "5"],
+    )
+    .success()
+    .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+}
+
+#[test]
+fn test_damaged_index_is_refused_with_a_reason() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let reads_path = temp.path().join("reads.fq");
+    let index_path = temp.path().join("index.bin");
+    create_fasta(&ref_path, &[("ref", "ACGTACGTACGT")]).unwrap();
+    create_fastq(&reads_path, &[("r1", "ACGTACGTACGT", "IIIIIIIIIIII")]).unwrap();
+
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("--saveref")
+        .arg(&index_path)
+        .args(["--k", "5"])
+        .assert()
+        .success();
+    let whole = fs::read(&index_path).unwrap();
+    let truncated = temp.path().join("truncated.bin");
+    fs::write(&truncated, &whole[..whole.len() - 4]).unwrap();
+
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--binref")
+        .arg(&truncated)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("its k-mers cannot be read"));
+    // With a reference to fall back on, the run says why and rebuilds.
+    nucleaze_cmd()
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--binref")
+        .arg(&truncated)
+        .arg("--ref")
+        .arg(&ref_path)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("its k-mers cannot be read"))
+        .stderr(predicate::str::contains("Building from"))
+        .stdout(predicate::str::contains("Added 4 k-mer(s)"));
 }
 
 #[test]
@@ -1531,7 +1837,11 @@ fn test_incomplete_profile_has_no_success_footer() {
         .args(["--k", "3"])
         .assert()
         .failure();
-    assert!(!fs::read_to_string(profile).unwrap().contains("#total_reads"));
+    assert!(
+        !fs::read_to_string(profile)
+            .unwrap()
+            .contains("#total_reads")
+    );
 }
 
 #[test]
@@ -1707,8 +2017,9 @@ fn test_translated_alphabet_matches_through_silent_changes_on_both_strands() {
         .arg(&index_path)
         .args(["--k", "7", "--alphabet", "murphy10"])
         .assert()
+        .failure()
         .stderr(predicate::str::contains(
-            "Invalid serialized reference file",
+            "it holds aa20 k-mers with k=7, but murphy10 k=7 was asked for",
         ));
 
     // k beyond what fits in 64 bits is refused.
@@ -2268,8 +2579,9 @@ fn test_wobble_alphabet_matches_through_third_position_changes() {
         .arg(&index_path)
         .args(["--k", "5", "--alphabet", "murphy10"])
         .assert()
+        .failure()
         .stderr(predicate::str::contains(
-            "Invalid serialized reference file",
+            "it holds wobble k-mers with k=5, but murphy10 k=5 was asked for",
         ));
 }
 
@@ -2311,7 +2623,9 @@ fn test_low_complexity_filters_remove_repetitive_index_kmers() {
     // Only AAAAAAAA has a single letter.
     run(&["--mindistinct", "2"])
         .success()
-        .stdout(predicate::str::contains("Removed 1 low-complexity k-mer(s)"))
+        .stdout(predicate::str::contains(
+            "Removed 1 low-complexity k-mer(s)",
+        ))
         .stdout(predicate::str::contains("Matches:\t\t1 reads"));
     run(&["--minentropy", "1.0"])
         .success()
@@ -2442,12 +2756,16 @@ fn test_second_index_matches_reads_that_either_index_matches() {
         .success()
         .stdout(predicate::str::contains("Matches:\t\t1 reads"));
 
-    both(&["--alphabet2", "aa20"])
-        .failure()
-        .stderr(predicate::str::contains("--binref2 needs --k2"));
+    // The second index records its own k and alphabet, so neither has to be given.
+    both(&["--minhits2", "3"])
+        .success()
+        .stdout(predicate::str::contains("Matches:\t\t2 reads"));
     both(&["--k2", "6", "--alphabet2", "aa20"])
         .failure()
-        .stderr(predicate::str::contains("could not load --binref2"));
+        .stderr(predicate::str::contains("could not load --binref2"))
+        .stderr(predicate::str::contains(
+            "it holds aa20 k-mers with k=7, but aa20 k=6 was asked for",
+        ));
     both(&["--k2", "7", "--alphabet2", "aa20", "--profile", "hits.tsv"])
         .failure()
         .stderr(predicate::str::contains("without --binref2"));
