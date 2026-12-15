@@ -596,6 +596,8 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
         }
         header.kmers = processor.num_kmers() as u64;
 
+        // The index is final: add the filter that speeds up lookups in a large index.
+        processor.ref_kmers.build_front();
         let processor = Arc::new(processor);
         let read_fn: ReadFn = {
             let p = processor.clone();
@@ -623,6 +625,7 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
                     exit(1);
                 }
             };
+            store2.build_front();
             let canonical2 = second.header.canonical || use_canonical;
             let processor2 = Arc::new(
                 KmerProcessor::new(k2, min_hits2, canonical2, store2).with_alphabet(alphabet2),

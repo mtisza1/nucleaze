@@ -42,6 +42,10 @@ Inspired by [BBDuk](https://archive.jgi.doe.gov/data-and-tools/software-tools/bb
 - Uses saved index on subsequent runs if `--binref <file>` is included
 - A saved index records its k, alphabet, `--canonical` setting and the filters applied to it, so `--k` and `--alphabet` can be left out when loading it. See [Saved index files](#saved-index-files)
 
+**Fast exact lookups**:
+- An exact-mode index of a million k-mers or more gets a small filter in front of it when it is loaded or built. Most k-mers of a read are not in the index, and the filter rejects them with one memory access that is requested ahead of time. Results are unchanged, because a k-mer the filter lets through is still checked against the exact index
+- The filter adds 1 to 2 bytes per k-mer of memory (about 0.13 GB for 80 million k-mers) and is not saved with the index
+
 **K-mer alphabets** (exact mode only):
 - `--alphabet nt` (default) matches nucleotide k-mers
 - `--alphabet aa20`, `murphy10` or `dayhoff6` translates reference and reads in all six reading frames and matches amino-acid k-mers, so reads still match after changes that keep the protein the same. `murphy10` and `dayhoff6` merge similar amino acids into 10 and 6 groups
