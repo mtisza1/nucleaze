@@ -91,6 +91,14 @@ impl KmerStore for HashShards {
 }
 
 impl HashShards {
+    /// Check that every saved k-mer is in the shard used by lookup.
+    pub fn has_valid_shard_layout(&self, shards: &[Vec<u64>]) -> bool {
+        shards
+            .par_iter()
+            .enumerate()
+            .all(|(index, shard)| shard.iter().all(|kmer| self.map(kmer) == index))
+    }
+
     /// Remove a k-mer; returns whether it was present.
     pub fn remove(&mut self, kmer: &u64) -> bool {
         let idx = self.map(kmer);
@@ -627,7 +635,8 @@ impl Alphabet {
         }
     }
 
-    /// Value stored in a saved index to mark its k and alphabet. It cannot be a real k-mer.
+    /// Value that indexes saved before the file header existed (`index_file`) keep among
+    /// their k-mers to mark k and the alphabet. Only used to read those older files.
     pub fn sentinel(self, k: usize) -> u64 {
         let tag = match self {
             Alphabet::Nt => 0u64,
@@ -727,8 +736,7 @@ impl Translator {
                     let r = i % 3;
                     fwd[r] = ((fwd[r] << 4) | (prev << 2) | bits) & self.cap;
                     rev[r] = (rev[r] >> 4) | ((((bits ^ 3) << 2) | (prev ^ 3)) << self.top_shift);
-                    if valid >= span
-                        && !f((i + 1 - span) as u32, 0, std::cmp::min(fwd[r], rev[r]))
+                    if valid >= span && !f((i + 1 - span) as u32, 0, std::cmp::min(fwd[r], rev[r]))
                     {
                         return;
                     }
@@ -840,11 +848,6 @@ impl<S: KmerStore> KmerProcessor<S> {
         self.translator
             .as_ref()
             .map_or(self.k, |t| t.window_bases())
-    }
-
-    /// Value stored in a saved index to mark its k and alphabet.
-    pub fn sentinel(&self) -> u64 {
-        self.alphabet().sentinel(self.k)
     }
 
     /// Call `f` with every k-mer of `seq` in the form the index stores.
@@ -1381,9 +1384,9 @@ mod wobble_tests {
         assert_eq!(a[0].0, 0);
         // Explicit value of the first window: letters at offsets (0,1) (3,4) (6,7) (9,10).
         let enc = |b: u8| encode(b).unwrap();
-        let fwd = [0usize, 3, 6, 9]
-            .iter()
-            .fold(0u64, |v, &o| (v << 4) | (enc(seq[o]) << 2) | enc(seq[o + 1]));
+        let fwd = [0usize, 3, 6, 9].iter().fold(0u64, |v, &o| {
+            (v << 4) | (enc(seq[o]) << 2) | enc(seq[o + 1])
+        });
         let rc = revcomp(&seq[..11]);
         let rev = [0usize, 3, 6, 9]
             .iter()

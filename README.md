@@ -40,6 +40,7 @@ Inspired by [BBDuk](https://archive.jgi.doe.gov/data-and-tools/software-tools/bb
 **De/serializing references**:  
 - Builds a serialized reference k-mer index using Bincode if `--binref <file>` is provided from references provided with `--ref <file>`
 - Uses saved index on subsequent runs if `--binref <file>` is included
+- A saved index records its k, alphabet, `--canonical` setting and the filters applied to it, so `--k` and `--alphabet` can be left out when loading it. See [Saved index files](#saved-index-files)
 
 **K-mer alphabets** (exact mode only):
 - `--alphabet nt` (default) matches nucleotide k-mers
@@ -112,20 +113,51 @@ nucleaze --in reads.fq --ref refs.fa --k 13 --alphabet murphy10 --minentropy 2  
 
 # Screen paired reads with both
 nucleaze --in R1.fq --in2 R2.fq --outm matched.fq --outu unmatched.fq \
-  --binref wobble.bin --k 12 --alphabet wobble \
-  --binref2 murphy.bin --k2 13 --alphabet2 murphy10 --minhits2 3 --pairhits2
+  --binref wobble.bin --binref2 murphy.bin --minhits2 3 --pairhits2
 ```
 
-Here a pair is a match if either read has one wobble-seed hit, or if the two reads have three Murphy-10 hits between them.
+Here a pair is a match if either read has one wobble-seed hit, or if the two reads have three Murphy-10 hits between them. Each saved index supplies its own k and alphabet.
 
-Each index keeps its own settings: `--k`, `--alphabet`, `--minhits` and `--pairhits` apply to the main index, and `--k2`, `--alphabet2`, `--minhits2` and `--pairhits2` to the second. The index filters (`--subtract`, `--mindistinct`, `--minentropy`) apply to the main index only, so filter the second index when you build it. `--canonical` applies to both. `--binref2` cannot be used with `--fpr` or `--profile`.
+Each index keeps its own settings: `--k`, `--alphabet`, `--minhits` and `--pairhits` apply to the main index, and `--k2`, `--alphabet2`, `--minhits2` and `--pairhits2` to the second. The index filters (`--subtract`, `--mindistinct`, `--minentropy`) apply to the main index only, so filter the second index when you build it. Each index uses the `--canonical` setting it was built with. `--binref2` cannot be used with `--fpr` or `--profile`.
 
 To remove k-mers shared with a host genome from an index:
 
 ```bash
-nucleaze --binref wobble.bin --k 12 --alphabet wobble --sharedwith host.fa --sharedout shared.bin
-nucleaze --in reads.fq --binref wobble.bin --k 12 --alphabet wobble --subtract shared.bin --saveref wobble-nohost.bin
+nucleaze --binref wobble.bin --sharedwith host.fa --sharedout shared.bin
+nucleaze --in reads.fq --binref wobble.bin --subtract shared.bin --saveref wobble-nohost.bin
 ```
+
+---
+
+## **Saved index files**
+
+An exact-mode index saved with `--saveref` starts with a short header that records what the index is:
+
+```bash
+nucleaze --indexinfo wobble-nohost.bin
+```
+
+```
+nucleaze_version=1.5.0-alpha
+alphabet=wobble
+k=12
+canonical=false
+kmers=76248698
+shards=1024
+reference=refs.fa
+subtracted=49973
+subtract_file=shared.bin
+min_distinct=6
+min_entropy=0
+low_complexity_removed=2994465
+```
+
+- `--k`, `--alphabet`, `--k2` and `--alphabet2` can be left out when loading a saved index. If given, they must agree with the index: a primary-index mismatch can trigger a rebuild when `--ref` is given. A mismatch in `--binref2` is an error and that index must be rebuilt separately.
+- A nucleotide index built with `--canonical` is always searched with canonical k-mers. An index built without it is refused if `--canonical` is given.
+- Filters applied to a loaded index are added to what its header already records. A loaded index is written again by `--saveref` only when the run changed it.
+- Indexes saved by earlier versions have no header. They still load, but need the `--k`, `--alphabet` and `--canonical` they were built with, and nucleaze cannot check the last of these or tell which filters they went through. Loading one with `--saveref <new path>` writes a copy with a header. Old noncanonical nucleotide indexes with k=32 must be rebuilt from the reference to save them with a header.
+- Earlier versions of nucleaze cannot read indexes that have a header.
+- Bloom-mode indexes (`.nkb`) have their own format and are unchanged.
 
 ---
 
@@ -140,9 +172,10 @@ All of these need exact mode (`--fpr` unset or 0), except `--profile`.
 | `--minentropy <bits>` | Remove index k-mers whose letter composition has less Shannon entropy than this. |
 | `--subtract <file>` | Remove the k-mers listed in this file (the format `--sharedout` writes) from the index. |
 | `--sharedwith <fasta>` `--sharedout <file>` | Write the index k-mers that also occur in another FASTA, such as a host genome, then exit. |
-| `--binref2 <file>` | Second saved index. A read matches when either index matches it. Needs `--k2`. |
-| `--k2 <int>` | K-mer size of the second index. |
-| `--alphabet2 <name>` | Alphabet of the second index (default `nt`). |
+| `--binref2 <file>` | Second saved index. A read matches when either index matches it. |
+| `--k2 <int>` | K-mer size of the second index. Only needed for an index saved without a header. |
+| `--alphabet2 <name>` | Alphabet of the second index. Only needed for an index saved without a header (default `nt`). |
+| `--indexinfo <file>` | Print the header of a saved index, then exit. |
 | `--minhits2 <int>` | Minimum hits for the second index (default 1). |
 | `--pairhits2` | `--pairhits` for the second index. |
 | `--pairhits` | Paired input: a pair matches when its two reads' hits add up to `--minhits`, instead of either read reaching it alone. |
