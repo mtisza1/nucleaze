@@ -152,10 +152,10 @@ min_entropy=0
 low_complexity_removed=2994465
 ```
 
-- `--k`, `--alphabet`, `--k2` and `--alphabet2` can be left out when loading a saved index. If given, they must agree with the index: a mismatch is an error, or with `--ref` a rebuild from the reference.
+- `--k`, `--alphabet`, `--k2` and `--alphabet2` can be left out when loading a saved index. If given, they must agree with the index: a primary-index mismatch can trigger a rebuild when `--ref` is given. A mismatch in `--binref2` is an error and that index must be rebuilt separately.
 - A nucleotide index built with `--canonical` is always searched with canonical k-mers. An index built without it is refused if `--canonical` is given.
 - Filters applied to a loaded index are added to what its header already records. A loaded index is written again by `--saveref` only when the run changed it.
-- Indexes saved by earlier versions have no header. They still load, but need the `--k`, `--alphabet` and `--canonical` they were built with, and nucleaze cannot check the last of these or tell which filters they went through. Loading one with `--saveref <new path>` writes a copy with a header.
+- Indexes saved by earlier versions have no header. They still load, but need the `--k`, `--alphabet` and `--canonical` they were built with, and nucleaze cannot check the last of these or tell which filters they went through. Loading one with `--saveref <new path>` writes a copy with a header. Old noncanonical nucleotide indexes with k=32 must be rebuilt from the reference to save them with a header.
 - Earlier versions of nucleaze cannot read indexes that have a header.
 - Bloom-mode indexes (`.nkb`) have their own format and are unchanged.
 

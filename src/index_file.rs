@@ -13,8 +13,8 @@
 //! read; see `read_header`, which returns `None` for them.
 use crate::kmer_ops::Alphabet;
 
-use bincode::{config, decode_from_std_read, encode_into_std_write};
-use std::io::{BufRead, Read, Write};
+use bincode::{config, encode_into_std_write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 pub const MAGIC: &[u8; 8] = b"NCLZIDX\n";
 pub const FORMAT_VERSION: u32 = 1;
@@ -184,14 +184,23 @@ fn one_line(value: &str) -> String {
 
 /// Read the header at the start of a saved index, leaving `reader` at the payload.
 /// Returns `None`, with nothing consumed, for an index saved before headers existed.
-pub fn read_header<R: BufRead>(reader: &mut R) -> Result<Option<IndexHeader>, String> {
-    let io_err = |e: std::io::Error| format!("cannot read it: {e}");
+pub fn read_header<R: Read + Seek>(reader: &mut R) -> Result<Option<IndexHeader>, String> {
+    let io_err = |e: io::Error| format!("cannot read it: {e}");
     // A legacy index starts with its shard count (1024 as a u64), never with the magic.
-    let start = reader.fill_buf().map_err(io_err)?;
-    if !start.starts_with(MAGIC) {
-        return Ok(None);
+    let start = reader.stream_position().map_err(io_err)?;
+    let mut magic = [0; MAGIC.len()];
+    match reader.read_exact(&mut magic) {
+        Ok(()) if &magic == MAGIC => {}
+        Ok(()) => {
+            reader.seek(SeekFrom::Start(start)).map_err(io_err)?;
+            return Ok(None);
+        }
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            reader.seek(SeekFrom::Start(start)).map_err(io_err)?;
+            return Ok(None);
+        }
+        Err(e) => return Err(io_err(e)),
     }
-    reader.consume(MAGIC.len());
 
     let mut word = [0u8; 4];
     reader.read_exact(&mut word).map_err(io_err)?;
@@ -213,17 +222,69 @@ pub fn read_header<R: BufRead>(reader: &mut R) -> Result<Option<IndexHeader>, St
 }
 
 /// Read the k-mer shards that follow the header (or make up a whole legacy index).
-pub fn read_kmers<R: Read>(reader: &mut R) -> Result<Vec<Vec<u64>>, String> {
-    let shards: Vec<Vec<u64>> =
-        decode_from_std_read(reader, config::standard().with_fixed_int_encoding())
-            .map_err(|e| format!("its k-mers cannot be read: {e}"))?;
-    if shards.len() != SHARDS {
+pub fn read_kmers<R: Read + Seek>(
+    reader: &mut R,
+    expected_kmers: Option<u64>,
+) -> Result<Vec<Vec<u64>>, String> {
+    let io_err = |e: io::Error| format!("its k-mers cannot be read: {e}");
+    let shard_count = read_u64(reader).map_err(io_err)?;
+    if shard_count != SHARDS as u64 {
+        return Err(format!("it has {shard_count} shards instead of {SHARDS}"));
+    }
+
+    let start = reader.stream_position().map_err(io_err)?;
+    let end = reader.seek(SeekFrom::End(0)).map_err(io_err)?;
+    reader.seek(SeekFrom::Start(start)).map_err(io_err)?;
+    let bytes = end.saturating_sub(start);
+    if bytes < shard_count * 8 || bytes % 8 != 0 {
+        return Err("its k-mers cannot be read: incomplete payload".to_string());
+    }
+    let payload_kmers = bytes / 8 - shard_count;
+    if let Some(expected) = expected_kmers
+        && payload_kmers != expected
+    {
         return Err(format!(
-            "it has {} shards instead of {SHARDS}",
-            shards.len()
+            "its header says {expected} k-mers but its payload has space for {payload_kmers}"
         ));
     }
+
+    // The bincode format is fixed-width little-endian. Validate each vector length
+    // against its share of the file before allocating, including for legacy indexes.
+    let mut remaining = payload_kmers;
+    let mut shards = Vec::with_capacity(SHARDS);
+    let mut block = [0u8; 8192];
+    for _ in 0..SHARDS {
+        let count = read_u64(reader).map_err(io_err)?;
+        if count > remaining {
+            return Err("its k-mers cannot be read: shard length exceeds payload".to_string());
+        }
+        let length = usize::try_from(count).map_err(|_| "its shard is too large".to_string())?;
+        let mut shard = Vec::new();
+        shard
+            .try_reserve_exact(length)
+            .map_err(|e| format!("cannot allocate space for its k-mers: {e}"))?;
+        while shard.len() < length {
+            let size = (length - shard.len()).min(block.len() / 8) * 8;
+            reader.read_exact(&mut block[..size]).map_err(io_err)?;
+            shard.extend(
+                block[..size]
+                    .chunks_exact(8)
+                    .map(|word| u64::from_le_bytes(word.try_into().unwrap())),
+            );
+        }
+        remaining -= count;
+        shards.push(shard);
+    }
+    if remaining != 0 {
+        return Err("its k-mers cannot be read: trailing payload data".to_string());
+    }
     Ok(shards)
+}
+
+fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
+    let mut word = [0u8; 8];
+    reader.read_exact(&mut word)?;
+    Ok(u64::from_le_bytes(word))
 }
 
 /// Write a complete index file. `header.kmers` must equal the number of k-mers in `shards`.
@@ -233,6 +294,9 @@ pub fn write_index<W: Write>(
     shards: &Vec<Vec<u64>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let text = header.to_text();
+    if text.len() > MAX_HEADER_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "index header is too long").into());
+    }
     writer.write_all(MAGIC)?;
     writer.write_all(&FORMAT_VERSION.to_le_bytes())?;
     writer.write_all(&(text.len() as u32).to_le_bytes())?;
@@ -271,9 +335,9 @@ mod tests {
         let mut bytes = Vec::new();
         write_index(&mut bytes, &header, &shards).unwrap();
 
-        let mut reader = Cursor::new(bytes);
+        let mut reader = io::BufReader::with_capacity(3, Cursor::new(bytes));
         assert_eq!(read_header(&mut reader).unwrap(), Some(header));
-        assert_eq!(read_kmers(&mut reader).unwrap(), shards);
+        assert_eq!(read_kmers(&mut reader, Some(3)).unwrap(), shards);
     }
 
     #[test]
@@ -295,7 +359,7 @@ mod tests {
         .unwrap();
         let mut reader = Cursor::new(bytes);
         assert_eq!(read_header(&mut reader).unwrap(), None);
-        assert_eq!(read_kmers(&mut reader).unwrap(), shards);
+        assert_eq!(read_kmers(&mut reader, None).unwrap(), shards);
     }
 
     #[test]
@@ -336,10 +400,19 @@ mod tests {
         )
         .unwrap();
         assert!(
-            read_kmers(&mut Cursor::new(short))
+            read_kmers(&mut Cursor::new(short), None)
                 .unwrap_err()
                 .contains("4 shards")
         );
+    }
+
+    #[test]
+    fn an_oversized_header_is_rejected_before_writing() {
+        let mut header = example();
+        header.reference = "x".repeat(MAX_HEADER_BYTES);
+        let mut bytes = Vec::new();
+        assert!(write_index(&mut bytes, &header, &shards_with(&[1, 2, 3])).is_err());
+        assert!(bytes.is_empty());
     }
 
     #[test]

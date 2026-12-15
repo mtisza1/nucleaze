@@ -1,6 +1,6 @@
 use assert_cmd::Command;
 use bincode::{config, encode_into_std_write};
-use nucleaze::index_file::{read_header, read_kmers};
+use nucleaze::index_file::{read_header, read_kmers, write_index};
 use nucleaze::kmer_ops::Alphabet;
 use predicates::prelude::*;
 use std::fs::{self, File};
@@ -638,7 +638,7 @@ fn test_metadata_kmer_functional() {
     assert!(!header.canonical);
     assert_eq!(header.kmers, 4);
     assert_eq!(header.reference, "ref.fa");
-    let kmers = read_kmers(&mut reader).unwrap();
+    let kmers = read_kmers(&mut reader, Some(header.kmers)).unwrap();
     assert_eq!(kmers.iter().map(Vec::len).sum::<usize>(), 4);
 
     nucleaze_cmd()
@@ -897,6 +897,14 @@ fn test_index_saved_before_headers_still_loads() {
 
     // Saving to a new path adds the header; the old file is untouched.
     let before = fs::read(&legacy_path).unwrap();
+    let alias = temp.path().join("alias.bin");
+    fs::hard_link(&legacy_path, &alias).unwrap();
+    run(
+        &legacy_path,
+        &["--k", "5", "--saveref", alias.to_str().unwrap()],
+    )
+    .success();
+    assert_eq!(fs::read(&legacy_path).unwrap(), before);
     run(
         &legacy_path,
         &["--k", "5", "--saveref", upgraded_path.to_str().unwrap()],
@@ -922,6 +930,52 @@ fn test_index_saved_before_headers_still_loads() {
     )
     .success()
     .stdout(predicate::str::contains("Matches:\t\t1 reads"));
+}
+
+#[test]
+fn test_legacy_full_width_index_requires_a_reference_to_upgrade() {
+    let temp = TempDir::new().unwrap();
+    let legacy_path = temp.path().join("legacy.bin");
+    let saved_path = temp.path().join("saved.bin");
+    let ref_path = temp.path().join("ref.fa");
+    let reads_path = temp.path().join("reads.fq");
+    let sequence = "ACGTACGTACGTACGTACGTACGTACGTACGT";
+    create_fasta(&ref_path, &[("ref", sequence)]).unwrap();
+    create_fastq(&reads_path, &[("r1", sequence, &"I".repeat(32))]).unwrap();
+    write_legacy_index(&legacy_path, &[], Alphabet::Nt, 32);
+
+    let run = || {
+        let mut cmd = nucleaze_cmd();
+        cmd.arg("--binref")
+            .arg(&legacy_path)
+            .arg("--in")
+            .arg(&reads_path)
+            .args(["--k", "32"]);
+        cmd
+    };
+    run()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Loaded 1 k-mer(s)"));
+    run()
+        .arg("--saveref")
+        .arg(&saved_path)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "legacy marker may be a real k-mer",
+        ));
+    assert!(!saved_path.exists());
+    run()
+        .arg("--saveref")
+        .arg(&saved_path)
+        .arg("--ref")
+        .arg(&ref_path)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Building from"))
+        .stdout(predicate::str::contains("Added 1 k-mer(s)"));
+    assert!(saved_path.exists());
 }
 
 #[test]
@@ -968,6 +1022,74 @@ fn test_damaged_index_is_refused_with_a_reason() {
         .stderr(predicate::str::contains("its k-mers cannot be read"))
         .stderr(predicate::str::contains("Building from"))
         .stdout(predicate::str::contains("Added 4 k-mer(s)"));
+}
+
+#[test]
+fn test_saved_index_count_and_shard_layout_are_checked_before_use() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let reads_path = temp.path().join("reads.fq");
+    let index_path = temp.path().join("index.bin");
+    create_fasta(&ref_path, &[("ref", "ACGTACGTACGT")]).unwrap();
+    create_fastq(&reads_path, &[("r1", "ACGTACGTACGT", "IIIIIIIIIIII")]).unwrap();
+
+    let mut header = nucleaze::index_file::IndexHeader::new(Alphabet::Nt, 5, false, "");
+    let mut shards = vec![Vec::new(); nucleaze::index_file::SHARDS];
+    shards[0].push(1); // Value 1 belongs in shard 1.
+    for (count, reason) in [
+        (2, "its header says 2 k-mers"),
+        (1, "it has k-mers in the wrong shard"),
+    ] {
+        header.kmers = count;
+        write_index(&mut File::create(&index_path).unwrap(), &header, &shards).unwrap();
+        let run = || {
+            let mut cmd = nucleaze_cmd();
+            cmd.arg("--in")
+                .arg(&reads_path)
+                .arg("--binref")
+                .arg(&index_path);
+            cmd
+        };
+        run()
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(reason));
+        run()
+            .arg("--ref")
+            .arg(&ref_path)
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(reason))
+            .stderr(predicate::str::contains("Building from"))
+            .stdout(predicate::str::contains("Added 4 k-mer(s)"));
+    }
+}
+
+#[test]
+fn test_seqidmap_uses_reference_options_instead_of_index_header() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let map_path = temp.path().join("map.bin");
+    let index_path = temp.path().join("index.bin");
+    create_fasta(&ref_path, &[("ref", "ACGTACGTACGTACGTACGTA")]).unwrap();
+    let header = nucleaze::index_file::IndexHeader::new(Alphabet::Nt, 5, false, "");
+    write_index(
+        &mut File::create(&index_path).unwrap(),
+        &header,
+        &vec![Vec::new(); nucleaze::index_file::SHARDS],
+    )
+    .unwrap();
+
+    nucleaze_cmd()
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("--binref")
+        .arg(&index_path)
+        .arg("--seqidmap")
+        .arg(&map_path)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Wrote 1 k-mer(s)"));
 }
 
 #[test]
