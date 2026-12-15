@@ -9,9 +9,10 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FormatResult};
-use std::fs::{File, metadata, remove_file};
-use std::io::{BufReader, BufWriter, Result as IOResult, Write, stdin};
+use std::fs::{File, Permissions, metadata, remove_file};
+use std::io::{self, BufReader, BufWriter, Result as IOResult, Write, stdin};
 use std::mem;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::exit;
 use std::str::from_utf8_unchecked;
@@ -244,20 +245,29 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
     } else {
         peek_index_header(&bin_kmers_path).ok().flatten()
     };
-    let k = args
-        .k
-        .or(recorded.as_ref().map(|header| header.k))
-        .unwrap_or(21);
-    let alphabet = match args.alphabet.as_deref() {
-        None => recorded.as_ref().map_or(Alphabet::Nt, |h| h.alphabet),
+    let explicit_alphabet = match args.alphabet.as_deref() {
+        None => None,
         Some(name) => match Alphabet::parse(name) {
-            Some(alphabet) => alphabet,
+            Some(alphabet) => Some(alphabet),
             None => {
                 eprintln!("Error: --alphabet must be nt, aa20, murphy10, dayhoff6 or wobble");
                 exit(1);
             }
         },
     };
+    let cli_k = args.k.unwrap_or(21);
+    let cli_alphabet = explicit_alphabet.unwrap_or(Alphabet::Nt);
+    let (k, alphabet) = recorded.as_ref().map_or((cli_k, cli_alphabet), |header| {
+        let k = args.k.unwrap_or(header.k);
+        let alphabet = explicit_alphabet.unwrap_or(header.alphabet);
+        // An explicit override can be incompatible with the other setting from the
+        // header. If we can rebuild, let the load report the mismatch using CLI defaults.
+        if k > alphabet.max_k() && !ref_path.is_empty() {
+            (cli_k, cli_alphabet)
+        } else {
+            (k, alphabet)
+        }
+    });
     if alphabet != Alphabet::Nt {
         if k > alphabet.max_k() {
             eprintln!(
@@ -581,7 +591,13 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
                         }
                     }
                     println!("Removed {} k-mer(s) listed in {}", removed, path);
-                    header.subtracted += removed;
+                    header.subtracted =
+                        header.subtracted.checked_add(removed).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "index subtraction count overflow",
+                            )
+                        })?;
                     let name = file_name(path);
                     if !header.subtract_files.contains(&name) {
                         header.subtract_files.push(name);
@@ -602,7 +618,15 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
                 .ref_kmers
                 .retain(|kmer| complexity.keeps(*kmer, k, bits));
             println!("Removed {} low-complexity k-mer(s)", removed);
-            header.low_complexity_removed += removed as u64;
+            header.low_complexity_removed = header
+                .low_complexity_removed
+                .checked_add(removed as u64)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "index low-complexity count overflow",
+                    )
+                })?;
             header.min_distinct = header.min_distinct.max(complexity.min_distinct);
             header.min_entropy = header.min_entropy.max(complexity.min_entropy);
         }
@@ -1025,7 +1049,7 @@ fn load_hash_index(
     }
     // At full-width nucleotide k, a real noncanonical k-mer can equal the marker.
     // Retain it for legacy lookups because the old file cannot distinguish the two.
-    if alphabet == Alphabet::Nt && k == alphabet.max_k() && !use_canonical {
+    if legacy_marker_is_ambiguous(alphabet, k, use_canonical) {
         if needs_writable_index {
             store.clear();
             return Err(
@@ -1045,13 +1069,22 @@ fn load_hash_index(
     })
 }
 
+fn legacy_marker_is_ambiguous(alphabet: Alphabet, k: usize, canonical: bool) -> bool {
+    alphabet == Alphabet::Nt && k == alphabet.max_k() && !canonical
+}
+
 /// Log what a loaded index is, and anything the user should know about how it is used.
 fn announce_index(header: &IndexHeader, legacy: bool, use_canonical: bool) {
     if legacy {
         println!(
             "Index has no header (saved by an older nucleaze): --k, --alphabet and \
-             --canonical are taken on trust. Save it to a new path with --saveref to add one."
+             --canonical are taken on trust."
         );
+        if legacy_marker_is_ambiguous(header.alphabet, header.k, header.canonical) {
+            println!("Rebuild from --ref to save this index with a header.");
+        } else {
+            println!("Save it to a new path with --saveref to add a header.");
+        }
         return;
     }
     println!("Index: {}", header.describe());
@@ -1394,12 +1427,24 @@ fn serialize_hash_kmers(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    let previous_permissions = match metadata(&destination) {
+        Ok(existing) => Some(existing.permissions()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut builder = tempfile::Builder::new();
+    if previous_permissions.is_none() {
+        builder.permissions(Permissions::from_mode(0o666));
+    }
+    let mut temp = builder.tempfile_in(parent)?;
     write_index(
         &mut BufWriter::new(temp.as_file_mut()),
         header,
         &processor.serialize_kmers(),
     )?;
+    if let Some(permissions) = previous_permissions {
+        temp.as_file().set_permissions(permissions)?;
+    }
     temp.persist(destination)?;
     Ok(())
 }

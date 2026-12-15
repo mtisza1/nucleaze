@@ -1066,6 +1066,43 @@ fn test_saved_index_count_and_shard_layout_are_checked_before_use() {
 }
 
 #[test]
+fn test_reference_fallback_uses_cli_defaults_when_inherited_settings_conflict() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let reads_path = temp.path().join("reads.fq");
+    let index_path = temp.path().join("index.bin");
+    let saved_path = temp.path().join("rebuilt.bin");
+    let seq = "ACGTACGTACGTACGTA";
+    create_fasta(&ref_path, &[("ref", seq)]).unwrap();
+    create_fastq(&reads_path, &[("read", seq, &"I".repeat(seq.len()))]).unwrap();
+
+    let header = nucleaze::index_file::IndexHeader::new(Alphabet::Aa20, 10, false, "");
+    write_index(
+        &mut File::create(&index_path).unwrap(),
+        &header,
+        &vec![Vec::new(); nucleaze::index_file::SHARDS],
+    )
+    .unwrap();
+    nucleaze_cmd()
+        .arg("--binref")
+        .arg(&index_path)
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("--in")
+        .arg(&reads_path)
+        .arg("--saveref")
+        .arg(&saved_path)
+        .args(["--k", "17"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Building from"))
+        .stdout(predicate::str::contains("Added 1 k-mer(s)"));
+    let mut reader = BufReader::new(File::open(saved_path).unwrap());
+    let rebuilt = read_header(&mut reader).unwrap().unwrap();
+    assert_eq!((rebuilt.alphabet, rebuilt.k), (Alphabet::Nt, 17));
+}
+
+#[test]
 fn test_seqidmap_uses_reference_options_instead_of_index_header() {
     let temp = TempDir::new().unwrap();
     let ref_path = temp.path().join("ref.fa");
