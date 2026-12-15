@@ -99,10 +99,10 @@ impl IndexHeader {
         for line in text.lines().filter(|line| !line.is_empty()) {
             let (key, value) = line
                 .split_once('=')
-                .ok_or_else(|| format!("header line without '=': {line}"))?;
-            let bad = || format!("header has an invalid value: {line}");
+                .ok_or_else(|| format!("header line without '=': {}", one_line(line)))?;
+            let bad = || format!("header has an invalid value: {}", one_line(line));
             match key {
-                "nucleaze_version" => header.nucleaze_version = value.to_string(),
+                "nucleaze_version" => header.nucleaze_version = one_line(value),
                 "alphabet" => alphabet = Some(Alphabet::parse(value).ok_or_else(bad)?),
                 "k" => k = Some(value.parse::<usize>().map_err(|_| bad())?),
                 "canonical" => canonical = Some(value.parse::<bool>().map_err(|_| bad())?),
@@ -110,13 +110,14 @@ impl IndexHeader {
                 "shards" => {
                     if value.parse::<usize>().map_err(|_| bad())? != SHARDS {
                         return Err(format!(
-                            "index has {value} shards, this version reads {SHARDS}"
+                            "index has {} shards, this version reads {SHARDS}",
+                            one_line(value)
                         ));
                     }
                 }
-                "reference" => header.reference = value.to_string(),
+                "reference" => header.reference = one_line(value),
                 "subtracted" => header.subtracted = value.parse().map_err(|_| bad())?,
-                "subtract_file" => header.subtract_files.push(value.to_string()),
+                "subtract_file" => header.subtract_files.push(one_line(value)),
                 "min_distinct" => header.min_distinct = value.parse().map_err(|_| bad())?,
                 "min_entropy" => header.min_entropy = value.parse().map_err(|_| bad())?,
                 "low_complexity_removed" => {
@@ -422,6 +423,17 @@ mod tests {
         let parsed = IndexHeader::from_text(&header.to_text()).unwrap();
         assert_eq!(parsed.kmers, 3);
         assert_eq!(parsed.reference, "odd_kmers=99");
+    }
+
+    #[test]
+    fn parsed_header_text_is_safe_to_log() {
+        let text = example().to_text().replace("refs.fa", "refs\x1b.fa");
+        let header = IndexHeader::from_text(&text).unwrap();
+        assert_eq!(header.reference, "refs_.fa");
+
+        let invalid = text.replace("k=13", "k=\x1b");
+        let error = IndexHeader::from_text(&invalid).unwrap_err();
+        assert_eq!(error, "header has an invalid value: k=_");
     }
 
     #[test]

@@ -5,6 +5,7 @@ use nucleaze::kmer_ops::Alphabet;
 use predicates::prelude::*;
 use std::fs::{self, File};
 use std::io::{BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -1063,6 +1064,48 @@ fn test_saved_index_count_and_shard_layout_are_checked_before_use() {
             .stderr(predicate::str::contains("Building from"))
             .stdout(predicate::str::contains("Added 4 k-mer(s)"));
     }
+}
+
+#[test]
+fn test_index_save_preserves_mode_and_rejects_non_regular_destination() {
+    let temp = TempDir::new().unwrap();
+    let ref_path = temp.path().join("ref.fa");
+    let reads_path = temp.path().join("reads.fq");
+    let index_path = temp.path().join("index.bin");
+    let folder = temp.path().join("folder");
+    create_fasta(&ref_path, &[("ref", "ACGTACGTACGT")]).unwrap();
+    create_fastq(&reads_path, &[("read", "ACGTACGTACGT", "IIIIIIIIIIII")]).unwrap();
+
+    let save = |destination: &Path, k: &str| {
+        nucleaze_cmd()
+            .arg("--in")
+            .arg(&reads_path)
+            .arg("--ref")
+            .arg(&ref_path)
+            .arg("--saveref")
+            .arg(destination)
+            .args(["--k", k])
+            .assert()
+    };
+    save(&index_path, "5").success();
+    fs::set_permissions(&index_path, fs::Permissions::from_mode(0o640)).unwrap();
+    save(&index_path, "6").success();
+    assert_eq!(
+        fs::metadata(&index_path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let mut reader = BufReader::new(File::open(&index_path).unwrap());
+    assert_eq!(read_header(&mut reader).unwrap().unwrap().k, 6);
+
+    fs::create_dir(&folder).unwrap();
+    let existing = folder.join("existing.txt");
+    fs::write(&existing, "existing contents").unwrap();
+    save(&folder, "5")
+        .failure()
+        .stderr(predicate::str::contains(
+            "the index destination is not a regular file",
+        ));
+    assert_eq!(fs::read_to_string(existing).unwrap(), "existing contents");
 }
 
 #[test]

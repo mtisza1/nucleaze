@@ -9,10 +9,10 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FormatResult};
-use std::fs::{File, Permissions, metadata, remove_file};
+use std::fs::{File, OpenOptions, Permissions, metadata, remove_file};
 use std::io::{self, BufReader, BufWriter, Result as IOResult, Write, stdin};
 use std::mem;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::exit;
 use std::str::from_utf8_unchecked;
@@ -579,6 +579,10 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
             }
         }
 
+        let legacy_marker = (legacy
+            && legacy_marker_is_ambiguous(header.alphabet, header.k, header.canonical))
+        .then(|| header.alphabet.sentinel(header.k));
+
         // `--subtract`: drop listed k-mers (for example those shared with a host genome)
         // before the index is saved or used.
         if let Some(path) = &subtract_path {
@@ -586,7 +590,7 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
                 Ok(kmers) => {
                     let mut removed = 0u64;
                     for kmer in kmers {
-                        if processor.ref_kmers.remove(&kmer) {
+                        if Some(kmer) != legacy_marker && processor.ref_kmers.remove(&kmer) {
                             removed += 1;
                         }
                     }
@@ -616,7 +620,7 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
             let (k, bits) = (processor.k, processor.alphabet().bits());
             let removed = processor
                 .ref_kmers
-                .retain(|kmer| complexity.keeps(*kmer, k, bits));
+                .retain(|kmer| Some(*kmer) == legacy_marker || complexity.keeps(*kmer, k, bits));
             println!("Removed {} low-complexity k-mer(s)", removed);
             header.low_complexity_removed = header
                 .low_complexity_removed
@@ -703,10 +707,10 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
         if changed || upgrade {
             if !save_kmers_path.is_empty() {
                 header.nucleaze_version = env!("CARGO_PKG_VERSION").to_string();
-                match serialize_hash_kmers(&save_kmers_path, &processor, &header) {
-                    Ok(()) => println!("Saved serialized k-mers to {}", save_kmers_path),
-                    Err(e) => eprintln!("Could not serialize reference k-mers: {}", e),
-                }
+                serialize_hash_kmers(&save_kmers_path, &processor, &header).map_err(|e| {
+                    io::Error::other(format!("Could not serialize reference k-mers: {e}"))
+                })?;
+                println!("Saved serialized k-mers to {}", save_kmers_path);
             } else if !loaded {
                 println!("K-mer index not serialized");
             }
@@ -1428,7 +1432,30 @@ fn serialize_hash_kmers(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let previous_permissions = match metadata(&destination) {
-        Ok(existing) => Some(existing.permissions()),
+        Ok(existing) => {
+            if !existing.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the index destination is not a regular file",
+                )
+                .into());
+            }
+            // Check write access without truncating the original. Avoid a blocking
+            // open if the destination changes to a named pipe after the type check.
+            let existing = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&destination)?;
+            let current = existing.metadata()?;
+            if !current.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the index destination is not a regular file",
+                )
+                .into());
+            }
+            Some(current.permissions())
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
