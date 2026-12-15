@@ -2097,6 +2097,18 @@ mod tests {
     }
 
     #[test]
+    fn zero_threshold_requires_one_translated_hit() {
+        let mut processor = hash_processor(1, 0, false).with_alphabet(Alphabet::Aa20);
+        add_hash_references(&mut processor, &[b"ATG"]);
+        assert!(!processor.process_read(b"CCCCCC"));
+        assert_eq!(processor.hit_count(b"CCCCCC"), 0);
+
+        // The leading CCC misses before ATG hits in the forward frame.
+        assert!(processor.process_read(b"CCCATG"));
+        assert_eq!(processor.hit_count(b"CCCATG"), 1);
+    }
+
+    #[test]
     fn hit_count_is_the_hit_total_capped_at_the_threshold() {
         // Reference AAACCC has the 3-mers AAA, AAC, ACC, CCC.
         let reference: &[u8] = b"AAACCC";
