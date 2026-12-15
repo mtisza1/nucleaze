@@ -9,9 +9,11 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FormatResult};
-use std::fs::{File, metadata, remove_file};
-use std::io::{BufReader, BufWriter, Result as IOResult, Write, stdin};
+use std::fs::{File, OpenOptions, Permissions, metadata, remove_file};
+use std::io::{self, BufReader, BufWriter, Result as IOResult, Write, stdin};
 use std::mem;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::process::exit;
 use std::str::from_utf8_unchecked;
 use std::sync::{
@@ -238,25 +240,34 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
 
     // A saved exact-mode index records its own k and alphabet, which stand in for
     // `--k` and `--alphabet` when those are not given.
-    let recorded = if fpr > 0.0 || bin_kmers_path.is_empty() {
+    let recorded = if fpr > 0.0 || bin_kmers_path.is_empty() || args.seqidmap.is_some() {
         None
     } else {
         peek_index_header(&bin_kmers_path).ok().flatten()
     };
-    let k = args
-        .k
-        .or(recorded.as_ref().map(|header| header.k))
-        .unwrap_or(21);
-    let alphabet = match args.alphabet.as_deref() {
-        None => recorded.as_ref().map_or(Alphabet::Nt, |h| h.alphabet),
+    let explicit_alphabet = match args.alphabet.as_deref() {
+        None => None,
         Some(name) => match Alphabet::parse(name) {
-            Some(alphabet) => alphabet,
+            Some(alphabet) => Some(alphabet),
             None => {
                 eprintln!("Error: --alphabet must be nt, aa20, murphy10, dayhoff6 or wobble");
                 exit(1);
             }
         },
     };
+    let cli_k = args.k.unwrap_or(21);
+    let cli_alphabet = explicit_alphabet.unwrap_or(Alphabet::Nt);
+    let (k, alphabet) = recorded.as_ref().map_or((cli_k, cli_alphabet), |header| {
+        let k = args.k.unwrap_or(header.k);
+        let alphabet = explicit_alphabet.unwrap_or(header.alphabet);
+        // An explicit override can be incompatible with the other setting from the
+        // header. If we can rebuild, let the load report the mismatch using CLI defaults.
+        if k > alphabet.max_k() && !ref_path.is_empty() {
+            (cli_k, cli_alphabet)
+        } else {
+            (k, alphabet)
+        }
+    });
     if alphabet != Alphabet::Nt {
         if k > alphabet.max_k() {
             eprintln!(
@@ -506,10 +517,21 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
         let mut store = HashShards::new(0, 0.0);
 
         // Try loading a saved hash index before building a new one.
+        let save_copy = !save_kmers_path.is_empty()
+            && !crate::paths_alias(Path::new(&save_kmers_path), Path::new(&bin_kmers_path));
+        let needs_writable_index = !save_kmers_path.is_empty()
+            && (save_copy || subtract_path.is_some() || complexity.is_active());
         let loaded = if bin_kmers_path.is_empty() {
             None
         } else {
-            match load_hash_index(&bin_kmers_path, &mut store, k, alphabet, use_canonical) {
+            match load_hash_index(
+                &bin_kmers_path,
+                &mut store,
+                k,
+                alphabet,
+                use_canonical,
+                needs_writable_index,
+            ) {
                 Ok(loaded) => Some(loaded),
                 Err(reason) if ref_path.is_empty() => {
                     eprintln!("Error: cannot use index {}: {}", bin_kmers_path, reason);
@@ -557,6 +579,10 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
             }
         }
 
+        let legacy_marker = (legacy
+            && legacy_marker_is_ambiguous(header.alphabet, header.k, header.canonical))
+        .then(|| header.alphabet.sentinel(header.k));
+
         // `--subtract`: drop listed k-mers (for example those shared with a host genome)
         // before the index is saved or used.
         if let Some(path) = &subtract_path {
@@ -564,12 +590,18 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
                 Ok(kmers) => {
                     let mut removed = 0u64;
                     for kmer in kmers {
-                        if processor.ref_kmers.remove(&kmer) {
+                        if Some(kmer) != legacy_marker && processor.ref_kmers.remove(&kmer) {
                             removed += 1;
                         }
                     }
                     println!("Removed {} k-mer(s) listed in {}", removed, path);
-                    header.subtracted += removed;
+                    header.subtracted =
+                        header.subtracted.checked_add(removed).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "index subtraction count overflow",
+                            )
+                        })?;
                     let name = file_name(path);
                     if !header.subtract_files.contains(&name) {
                         header.subtract_files.push(name);
@@ -588,9 +620,17 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
             let (k, bits) = (processor.k, processor.alphabet().bits());
             let removed = processor
                 .ref_kmers
-                .retain(|kmer| complexity.keeps(*kmer, k, bits));
+                .retain(|kmer| Some(*kmer) == legacy_marker || complexity.keeps(*kmer, k, bits));
             println!("Removed {} low-complexity k-mer(s)", removed);
-            header.low_complexity_removed += removed as u64;
+            header.low_complexity_removed = header
+                .low_complexity_removed
+                .checked_add(removed as u64)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "index low-complexity count overflow",
+                    )
+                })?;
             header.min_distinct = header.min_distinct.max(complexity.min_distinct);
             header.min_entropy = header.min_entropy.max(complexity.min_entropy);
         }
@@ -618,13 +658,14 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
 
         if let Some((path, k2, alphabet2)) = second {
             let mut store2 = HashShards::new(0, 0.0);
-            let second = match load_hash_index(&path, &mut store2, k2, alphabet2, use_canonical) {
-                Ok(second) => second,
-                Err(reason) => {
-                    eprintln!("Error: could not load --binref2 {}: {}", path, reason);
-                    exit(1);
-                }
-            };
+            let second =
+                match load_hash_index(&path, &mut store2, k2, alphabet2, use_canonical, false) {
+                    Ok(second) => second,
+                    Err(reason) => {
+                        eprintln!("Error: could not load --binref2 {}: {}", path, reason);
+                        exit(1);
+                    }
+                };
             store2.build_front();
             let canonical2 = second.header.canonical || use_canonical;
             let processor2 = Arc::new(
@@ -665,14 +706,14 @@ pub fn run(args: crate::Args, start_time: Instant) -> IOResult<()> {
         // older index a header at a new path.
         let loaded = loaded_header.is_some();
         let changed = loaded_header.as_ref() != Some(&header);
-        let upgrade = legacy && save_kmers_path != bin_kmers_path;
+        let upgrade = legacy && save_copy;
         if changed || upgrade {
             if !save_kmers_path.is_empty() {
                 header.nucleaze_version = env!("CARGO_PKG_VERSION").to_string();
-                match serialize_hash_kmers(&save_kmers_path, &processor, &header) {
-                    Ok(()) => println!("Saved serialized k-mers to {}", save_kmers_path),
-                    Err(e) => eprintln!("Could not serialize reference k-mers: {}", e),
-                }
+                serialize_hash_kmers(&save_kmers_path, &processor, &header).map_err(|e| {
+                    io::Error::other(format!("Could not serialize reference k-mers: {e}"))
+                })?;
+                println!("Saved serialized k-mers to {}", save_kmers_path);
             } else if !loaded {
                 println!("K-mer index not serialized");
             }
@@ -960,11 +1001,13 @@ fn load_hash_index(
     k: usize,
     alphabet: Alphabet,
     use_canonical: bool,
+    needs_writable_index: bool,
 ) -> Result<LoadedIndex, String> {
     let file = File::open(path).map_err(|e| format!("cannot open it: {e}"))?;
     let mut reader = BufReader::with_capacity(4_000_000, file);
 
-    if let Some(header) = read_header(&mut reader)? {
+    let recorded = read_header(&mut reader)?;
+    if let Some(header) = &recorded {
         if header.alphabet != alphabet || header.k != k {
             return Err(format!(
                 "it holds {} k-mers with k={}, but {} k={} was asked for",
@@ -977,7 +1020,15 @@ fn load_hash_index(
         if use_canonical && alphabet == Alphabet::Nt && !header.canonical {
             return Err("it was built without --canonical, but --canonical was given".to_string());
         }
-        store.from_serialized(read_kmers(&mut reader)?);
+    }
+
+    let shards = read_kmers(&mut reader, recorded.as_ref().map(|header| header.kmers))?;
+    if !store.has_valid_shard_layout(&shards) {
+        return Err("it has k-mers in the wrong shard".to_string());
+    }
+    store.from_serialized(shards);
+
+    if let Some(header) = recorded {
         if store.count() as u64 != header.kmers {
             let found = store.count();
             store.clear();
@@ -993,8 +1044,8 @@ fn load_hash_index(
     }
 
     // Before headers, k and the alphabet were marked by one extra value among the k-mers.
-    store.from_serialized(read_kmers(&mut reader)?);
-    if !store.remove(&alphabet.sentinel(k)) {
+    let marker = alphabet.sentinel(k);
+    if !store.contains(&marker) {
         store.clear();
         return Err(format!(
             "it has no header and is not marked as {} k={} (an index saved by an older \
@@ -1002,6 +1053,19 @@ fn load_hash_index(
             alphabet.name(),
             k
         ));
+    }
+    // At full-width nucleotide k, a real noncanonical k-mer can equal the marker.
+    // Retain it for legacy lookups because the old file cannot distinguish the two.
+    if legacy_marker_is_ambiguous(alphabet, k, use_canonical) {
+        if needs_writable_index {
+            store.clear();
+            return Err(
+                "its legacy marker may be a real k-mer; rebuild from --ref to save this index"
+                    .to_string(),
+            );
+        }
+    } else {
+        store.remove(&marker);
     }
     let mut header = IndexHeader::new(alphabet, k, use_canonical, "");
     header.nucleaze_version = String::new();
@@ -1012,13 +1076,22 @@ fn load_hash_index(
     })
 }
 
+fn legacy_marker_is_ambiguous(alphabet: Alphabet, k: usize, canonical: bool) -> bool {
+    alphabet == Alphabet::Nt && k == alphabet.max_k() && !canonical
+}
+
 /// Log what a loaded index is, and anything the user should know about how it is used.
 fn announce_index(header: &IndexHeader, legacy: bool, use_canonical: bool) {
     if legacy {
         println!(
             "Index has no header (saved by an older nucleaze): --k, --alphabet and \
-             --canonical are taken on trust. Save it to a new path with --saveref to add one."
+             --canonical are taken on trust."
         );
+        if legacy_marker_is_ambiguous(header.alphabet, header.k, header.canonical) {
+            println!("Rebuild from --ref to save this index with a header.");
+        } else {
+            println!("Save it to a new path with --saveref to add a header.");
+        }
         return;
     }
     println!("Index: {}", header.describe());
@@ -1355,9 +1428,55 @@ fn serialize_hash_kmers(
     processor: &KmerProcessor<HashShards>,
     header: &IndexHeader,
 ) -> Result<(), Box<dyn Error>> {
-    let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
-    write_index(&mut writer, header, &processor.serialize_kmers())
+    let destination = crate::resolved_destination(Path::new(path))
+        .unwrap_or_else(|| Path::new(path).to_path_buf());
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let previous_permissions = match metadata(&destination) {
+        Ok(existing) => {
+            if !existing.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the index destination is not a regular file",
+                )
+                .into());
+            }
+            // Check write access without truncating the original. Avoid a blocking
+            // open if the destination changes to a named pipe after the type check.
+            let existing = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&destination)?;
+            let current = existing.metadata()?;
+            if !current.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the index destination is not a regular file",
+                )
+                .into());
+            }
+            Some(current.permissions())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut builder = tempfile::Builder::new();
+    if previous_permissions.is_none() {
+        builder.permissions(Permissions::from_mode(0o666));
+    }
+    let mut temp = builder.tempfile_in(parent)?;
+    write_index(
+        &mut BufWriter::new(temp.as_file_mut()),
+        header,
+        &processor.serialize_kmers(),
+    )?;
+    if let Some(permissions) = previous_permissions {
+        temp.as_file().set_permissions(permissions)?;
+    }
+    temp.persist(destination)?;
+    Ok(())
 }
 
 #[derive(PartialEq, Clone, Copy, Default)]

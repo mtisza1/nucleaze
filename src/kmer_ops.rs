@@ -270,6 +270,14 @@ impl HashShards {
         Some(bytes)
     }
 
+    /// Check that every saved k-mer is in the shard used by lookup.
+    pub fn has_valid_shard_layout(&self, shards: &[Vec<u64>]) -> bool {
+        shards
+            .par_iter()
+            .enumerate()
+            .all(|(index, shard)| shard.iter().all(|kmer| self.map(kmer) == index))
+    }
+
     /// Remove a k-mer; returns whether it was present.
     pub fn remove(&mut self, kmer: &u64) -> bool {
         let idx = self.map(kmer);

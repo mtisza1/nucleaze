@@ -38,10 +38,11 @@ INPUT PARAMETERS
     --binref <file>     (-b) Binary file containing serialized k-mer index,
                         increases performance. Nucleaze makes this
                         automatically based on '--ref' file if '--saveref'
-                        <file> is provided. A saved index records its k,
-                        alphabet, --canonical setting and the filters applied
-                        to it, so --k and --alphabet can be left out; if given
-                        they must agree with the index.
+                        <file> is provided. A headered exact-mode index
+                        records k, alphabet and --canonical. If supplied,
+                        --k and --alphabet must agree with its header. For
+                        older exact-mode files, provide the original settings
+                        (defaults: k=21, alphabet=nt, --canonical off).
     --indexinfo <file>  Print what a saved index records about itself (k,
                         alphabet, number of k-mers, reference, filters), then
                         exit.
@@ -110,8 +111,9 @@ SECOND INDEX
     --binref2 <file>    A second saved index (built earlier with --saveref).
                         A read matches when either index matches it, so a
                         nucleotide or wobble screen can run together with a
-                        translated one. Not with --profile or --fpr. Each
-                        index uses the --canonical setting it records.
+                        translated one. Not with --profile or --fpr. A
+                        headered index supplies its own --canonical setting.
+                        An older index uses the command line's --canonical.
     --k2 <int>          K-mer size of the second index. Only needed for an
                         index saved by an older nucleaze, which has no header.
     --alphabet2 nt      Alphabet of the second index; as for --k2.
@@ -476,6 +478,10 @@ fn validate_output_paths(args: &Args) -> io::Result<()> {
     };
     let binref = args.binref.as_ref().map(index_path);
     let saveref = args.saveref.as_ref().map(index_path);
+    let read_inputs = [
+        ("--in", args.r#in.as_deref().filter(|path| *path != "-")),
+        ("--in2", args.in2.as_deref()),
+    ];
     let read_outputs = [
         ("--outm", args.outm.as_deref()),
         ("--outu", args.outu.as_deref()),
@@ -489,10 +495,24 @@ fn validate_output_paths(args: &Args) -> io::Result<()> {
         new_outputs.push(("--seqidmap", args.seqidmap.as_deref()));
         new_outputs.push(("--seqidmap names file", map_names.as_deref()));
     } else {
+        let save_output = ("--saveref", saveref.as_deref());
+        let subtract_input = ("--subtract", args.subtract.as_deref());
+        if !bloom {
+            // The primary --binref is intentionally allowed to be updated in place.
+            reject_path_collision(save_output, ("--ref", args.r#ref.as_deref()))?;
+            reject_path_collision(save_output, subtract_input)?;
+            if args.sharedout.is_some() {
+                reject_path_collision(save_output, ("--sharedwith", args.sharedwith.as_deref()))?;
+            } else {
+                for path in read_inputs.into_iter().chain(read_outputs) {
+                    reject_path_collision(save_output, path)?;
+                }
+            }
+        }
         protected.extend([
             ("--binref", args.binref.as_deref()),
-            ("--subtract", args.subtract.as_deref()),
-            ("--saveref", saveref.as_deref()),
+            subtract_input,
+            save_output,
         ]);
         if bloom {
             protected.push(("--binref index", binref.as_deref()));
@@ -501,16 +521,10 @@ fn validate_output_paths(args: &Args) -> io::Result<()> {
             protected.push(("--sharedwith", args.sharedwith.as_deref()));
             new_outputs.push(("--sharedout", args.sharedout.as_deref()));
         } else {
-            protected.extend([
-                ("--in", args.r#in.as_deref().filter(|path| *path != "-")),
-                ("--in2", args.in2.as_deref()),
-            ]);
+            protected.extend(read_inputs);
             protected.extend(read_outputs);
             let second_index = ("--binref2", args.binref2.as_deref());
-            for output in read_outputs
-                .into_iter()
-                .chain([("--saveref", saveref.as_deref())])
-            {
+            for output in read_outputs.into_iter().chain([save_output]) {
                 reject_path_collision(second_index, output)?;
             }
             new_outputs.push(("--profile", args.profile.as_deref()));
@@ -534,6 +548,16 @@ fn reject_path_collision(
         return Ok(());
     };
     let (left, right) = (Path::new(left), Path::new(right));
+    if paths_alias(left, right) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Argument error: {left_flag} and {right_flag} refer to the same file"),
+        ));
+    }
+    Ok(())
+}
+
+fn paths_alias(left: &Path, right: &Path) -> bool {
     let same_inode = match (fs::metadata(left), fs::metadata(right)) {
         (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
         _ => false,
@@ -541,13 +565,7 @@ fn reject_path_collision(
     let same_destination = resolved_destination(left)
         .zip(resolved_destination(right))
         .is_some_and(|(left, right)| left == right);
-    if left == right || same_inode || same_destination {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Argument error: {left_flag} and {right_flag} refer to the same file"),
-        ));
-    }
-    Ok(())
+    left == right || same_inode || same_destination
 }
 
 fn resolved_destination(path: &Path) -> Option<PathBuf> {

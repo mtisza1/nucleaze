@@ -13,8 +13,8 @@
 //! read; see `read_header`, which returns `None` for them.
 use crate::kmer_ops::Alphabet;
 
-use bincode::{config, decode_from_std_read, encode_into_std_write};
-use std::io::{BufRead, Read, Write};
+use bincode::{config, encode_into_std_write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 pub const MAGIC: &[u8; 8] = b"NCLZIDX\n";
 pub const FORMAT_VERSION: u32 = 1;
@@ -99,10 +99,10 @@ impl IndexHeader {
         for line in text.lines().filter(|line| !line.is_empty()) {
             let (key, value) = line
                 .split_once('=')
-                .ok_or_else(|| format!("header line without '=': {line}"))?;
-            let bad = || format!("header has an invalid value: {line}");
+                .ok_or_else(|| format!("header line without '=': {}", one_line(line)))?;
+            let bad = || format!("header has an invalid value: {}", one_line(line));
             match key {
-                "nucleaze_version" => header.nucleaze_version = value.to_string(),
+                "nucleaze_version" => header.nucleaze_version = one_line(value),
                 "alphabet" => alphabet = Some(Alphabet::parse(value).ok_or_else(bad)?),
                 "k" => k = Some(value.parse::<usize>().map_err(|_| bad())?),
                 "canonical" => canonical = Some(value.parse::<bool>().map_err(|_| bad())?),
@@ -110,15 +110,22 @@ impl IndexHeader {
                 "shards" => {
                     if value.parse::<usize>().map_err(|_| bad())? != SHARDS {
                         return Err(format!(
-                            "index has {value} shards, this version reads {SHARDS}"
+                            "index has {} shards, this version reads {SHARDS}",
+                            one_line(value)
                         ));
                     }
                 }
-                "reference" => header.reference = value.to_string(),
+                "reference" => header.reference = one_line(value),
                 "subtracted" => header.subtracted = value.parse().map_err(|_| bad())?,
-                "subtract_file" => header.subtract_files.push(value.to_string()),
+                "subtract_file" => header.subtract_files.push(one_line(value)),
                 "min_distinct" => header.min_distinct = value.parse().map_err(|_| bad())?,
-                "min_entropy" => header.min_entropy = value.parse().map_err(|_| bad())?,
+                "min_entropy" => {
+                    let entropy = value.parse::<f64>().map_err(|_| bad())?;
+                    if entropy.is_nan() {
+                        return Err(bad());
+                    }
+                    header.min_entropy = entropy;
+                }
                 "low_complexity_removed" => {
                     header.low_complexity_removed = value.parse().map_err(|_| bad())?
                 }
@@ -184,14 +191,23 @@ fn one_line(value: &str) -> String {
 
 /// Read the header at the start of a saved index, leaving `reader` at the payload.
 /// Returns `None`, with nothing consumed, for an index saved before headers existed.
-pub fn read_header<R: BufRead>(reader: &mut R) -> Result<Option<IndexHeader>, String> {
-    let io_err = |e: std::io::Error| format!("cannot read it: {e}");
+pub fn read_header<R: Read + Seek>(reader: &mut R) -> Result<Option<IndexHeader>, String> {
+    let io_err = |e: io::Error| format!("cannot read it: {e}");
     // A legacy index starts with its shard count (1024 as a u64), never with the magic.
-    let start = reader.fill_buf().map_err(io_err)?;
-    if !start.starts_with(MAGIC) {
-        return Ok(None);
+    let start = reader.stream_position().map_err(io_err)?;
+    let mut magic = [0; MAGIC.len()];
+    match reader.read_exact(&mut magic) {
+        Ok(()) if &magic == MAGIC => {}
+        Ok(()) => {
+            reader.seek(SeekFrom::Start(start)).map_err(io_err)?;
+            return Ok(None);
+        }
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            reader.seek(SeekFrom::Start(start)).map_err(io_err)?;
+            return Ok(None);
+        }
+        Err(e) => return Err(io_err(e)),
     }
-    reader.consume(MAGIC.len());
 
     let mut word = [0u8; 4];
     reader.read_exact(&mut word).map_err(io_err)?;
@@ -213,17 +229,69 @@ pub fn read_header<R: BufRead>(reader: &mut R) -> Result<Option<IndexHeader>, St
 }
 
 /// Read the k-mer shards that follow the header (or make up a whole legacy index).
-pub fn read_kmers<R: Read>(reader: &mut R) -> Result<Vec<Vec<u64>>, String> {
-    let shards: Vec<Vec<u64>> =
-        decode_from_std_read(reader, config::standard().with_fixed_int_encoding())
-            .map_err(|e| format!("its k-mers cannot be read: {e}"))?;
-    if shards.len() != SHARDS {
+pub fn read_kmers<R: Read + Seek>(
+    reader: &mut R,
+    expected_kmers: Option<u64>,
+) -> Result<Vec<Vec<u64>>, String> {
+    let io_err = |e: io::Error| format!("its k-mers cannot be read: {e}");
+    let shard_count = read_u64(reader).map_err(io_err)?;
+    if shard_count != SHARDS as u64 {
+        return Err(format!("it has {shard_count} shards instead of {SHARDS}"));
+    }
+
+    let start = reader.stream_position().map_err(io_err)?;
+    let end = reader.seek(SeekFrom::End(0)).map_err(io_err)?;
+    reader.seek(SeekFrom::Start(start)).map_err(io_err)?;
+    let bytes = end.saturating_sub(start);
+    if bytes < shard_count * 8 || bytes % 8 != 0 {
+        return Err("its k-mers cannot be read: incomplete payload".to_string());
+    }
+    let payload_kmers = bytes / 8 - shard_count;
+    if let Some(expected) = expected_kmers
+        && payload_kmers != expected
+    {
         return Err(format!(
-            "it has {} shards instead of {SHARDS}",
-            shards.len()
+            "its header says {expected} k-mers but its payload has space for {payload_kmers}"
         ));
     }
+
+    // The bincode format is fixed-width little-endian. Validate each vector length
+    // against its share of the file before allocating, including for legacy indexes.
+    let mut remaining = payload_kmers;
+    let mut shards = Vec::with_capacity(SHARDS);
+    let mut block = [0u8; 8192];
+    for _ in 0..SHARDS {
+        let count = read_u64(reader).map_err(io_err)?;
+        if count > remaining {
+            return Err("its k-mers cannot be read: shard length exceeds payload".to_string());
+        }
+        let length = usize::try_from(count).map_err(|_| "its shard is too large".to_string())?;
+        let mut shard = Vec::new();
+        shard
+            .try_reserve_exact(length)
+            .map_err(|e| format!("cannot allocate space for its k-mers: {e}"))?;
+        while shard.len() < length {
+            let size = (length - shard.len()).min(block.len() / 8) * 8;
+            reader.read_exact(&mut block[..size]).map_err(io_err)?;
+            shard.extend(
+                block[..size]
+                    .chunks_exact(8)
+                    .map(|word| u64::from_le_bytes(word.try_into().unwrap())),
+            );
+        }
+        remaining -= count;
+        shards.push(shard);
+    }
+    if remaining != 0 {
+        return Err("its k-mers cannot be read: trailing payload data".to_string());
+    }
     Ok(shards)
+}
+
+fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
+    let mut word = [0u8; 8];
+    reader.read_exact(&mut word)?;
+    Ok(u64::from_le_bytes(word))
 }
 
 /// Write a complete index file. `header.kmers` must equal the number of k-mers in `shards`.
@@ -233,6 +301,9 @@ pub fn write_index<W: Write>(
     shards: &Vec<Vec<u64>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let text = header.to_text();
+    if text.len() > MAX_HEADER_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "index header is too long").into());
+    }
     writer.write_all(MAGIC)?;
     writer.write_all(&FORMAT_VERSION.to_le_bytes())?;
     writer.write_all(&(text.len() as u32).to_le_bytes())?;
@@ -271,9 +342,9 @@ mod tests {
         let mut bytes = Vec::new();
         write_index(&mut bytes, &header, &shards).unwrap();
 
-        let mut reader = Cursor::new(bytes);
+        let mut reader = io::BufReader::with_capacity(3, Cursor::new(bytes));
         assert_eq!(read_header(&mut reader).unwrap(), Some(header));
-        assert_eq!(read_kmers(&mut reader).unwrap(), shards);
+        assert_eq!(read_kmers(&mut reader, Some(3)).unwrap(), shards);
     }
 
     #[test]
@@ -295,7 +366,7 @@ mod tests {
         .unwrap();
         let mut reader = Cursor::new(bytes);
         assert_eq!(read_header(&mut reader).unwrap(), None);
-        assert_eq!(read_kmers(&mut reader).unwrap(), shards);
+        assert_eq!(read_kmers(&mut reader, None).unwrap(), shards);
     }
 
     #[test]
@@ -336,10 +407,19 @@ mod tests {
         )
         .unwrap();
         assert!(
-            read_kmers(&mut Cursor::new(short))
+            read_kmers(&mut Cursor::new(short), None)
                 .unwrap_err()
                 .contains("4 shards")
         );
+    }
+
+    #[test]
+    fn an_oversized_header_is_rejected_before_writing() {
+        let mut header = example();
+        header.reference = "x".repeat(MAX_HEADER_BYTES);
+        let mut bytes = Vec::new();
+        assert!(write_index(&mut bytes, &header, &shards_with(&[1, 2, 3])).is_err());
+        assert!(bytes.is_empty());
     }
 
     #[test]
@@ -349,6 +429,26 @@ mod tests {
         let parsed = IndexHeader::from_text(&header.to_text()).unwrap();
         assert_eq!(parsed.kmers, 3);
         assert_eq!(parsed.reference, "odd_kmers=99");
+    }
+
+    #[test]
+    fn nan_entropy_metadata_is_rejected() {
+        let text = example()
+            .to_text()
+            .replace("min_entropy=2.25", "min_entropy=NaN");
+        let error = IndexHeader::from_text(&text).unwrap_err();
+        assert_eq!(error, "header has an invalid value: min_entropy=NaN");
+    }
+
+    #[test]
+    fn parsed_header_text_is_safe_to_log() {
+        let text = example().to_text().replace("refs.fa", "refs\x1b.fa");
+        let header = IndexHeader::from_text(&text).unwrap();
+        assert_eq!(header.reference, "refs_.fa");
+
+        let invalid = text.replace("k=13", "k=\x1b");
+        let error = IndexHeader::from_text(&invalid).unwrap_err();
+        assert_eq!(error, "header has an invalid value: k=_");
     }
 
     #[test]
