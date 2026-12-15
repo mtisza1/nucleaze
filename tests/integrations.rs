@@ -918,6 +918,19 @@ fn test_index_saved_before_headers_still_loads() {
         .stdout(predicate::str::contains("Loaded 1 k-mer(s)"))
         .stdout(predicate::str::contains("Matches:\t\t1 reads"));
 
+    let reads_alias = temp.path().join("reads-alias.fq");
+    std::os::unix::fs::symlink(&reads_path, &reads_alias).unwrap();
+    let before_reads = fs::read(&reads_path).unwrap();
+    run(
+        &legacy_path,
+        &["--k", "5", "--saveref", reads_alias.to_str().unwrap()],
+    )
+    .failure()
+    .stderr(predicate::str::contains(
+        "--saveref and --in refer to the same file",
+    ));
+    assert_eq!(fs::read(&reads_path).unwrap(), before_reads);
+
     // As a second index, an older file still needs --k2.
     run(
         &upgraded_path,

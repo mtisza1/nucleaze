@@ -119,7 +119,13 @@ impl IndexHeader {
                 "subtracted" => header.subtracted = value.parse().map_err(|_| bad())?,
                 "subtract_file" => header.subtract_files.push(one_line(value)),
                 "min_distinct" => header.min_distinct = value.parse().map_err(|_| bad())?,
-                "min_entropy" => header.min_entropy = value.parse().map_err(|_| bad())?,
+                "min_entropy" => {
+                    let entropy = value.parse::<f64>().map_err(|_| bad())?;
+                    if entropy.is_nan() {
+                        return Err(bad());
+                    }
+                    header.min_entropy = entropy;
+                }
                 "low_complexity_removed" => {
                     header.low_complexity_removed = value.parse().map_err(|_| bad())?
                 }
@@ -423,6 +429,15 @@ mod tests {
         let parsed = IndexHeader::from_text(&header.to_text()).unwrap();
         assert_eq!(parsed.kmers, 3);
         assert_eq!(parsed.reference, "odd_kmers=99");
+    }
+
+    #[test]
+    fn nan_entropy_metadata_is_rejected() {
+        let text = example()
+            .to_text()
+            .replace("min_entropy=2.25", "min_entropy=NaN");
+        let error = IndexHeader::from_text(&text).unwrap_err();
+        assert_eq!(error, "header has an invalid value: min_entropy=NaN");
     }
 
     #[test]

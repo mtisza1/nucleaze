@@ -478,6 +478,10 @@ fn validate_output_paths(args: &Args) -> io::Result<()> {
     };
     let binref = args.binref.as_ref().map(index_path);
     let saveref = args.saveref.as_ref().map(index_path);
+    let read_inputs = [
+        ("--in", args.r#in.as_deref().filter(|path| *path != "-")),
+        ("--in2", args.in2.as_deref()),
+    ];
     let read_outputs = [
         ("--outm", args.outm.as_deref()),
         ("--outu", args.outu.as_deref()),
@@ -491,10 +495,24 @@ fn validate_output_paths(args: &Args) -> io::Result<()> {
         new_outputs.push(("--seqidmap", args.seqidmap.as_deref()));
         new_outputs.push(("--seqidmap names file", map_names.as_deref()));
     } else {
+        let save_output = ("--saveref", saveref.as_deref());
+        let subtract_input = ("--subtract", args.subtract.as_deref());
+        if !bloom {
+            // The primary --binref is intentionally allowed to be updated in place.
+            reject_path_collision(save_output, ("--ref", args.r#ref.as_deref()))?;
+            reject_path_collision(save_output, subtract_input)?;
+            if args.sharedout.is_some() {
+                reject_path_collision(save_output, ("--sharedwith", args.sharedwith.as_deref()))?;
+            } else {
+                for path in read_inputs.into_iter().chain(read_outputs) {
+                    reject_path_collision(save_output, path)?;
+                }
+            }
+        }
         protected.extend([
             ("--binref", args.binref.as_deref()),
-            ("--subtract", args.subtract.as_deref()),
-            ("--saveref", saveref.as_deref()),
+            subtract_input,
+            save_output,
         ]);
         if bloom {
             protected.push(("--binref index", binref.as_deref()));
@@ -503,16 +521,10 @@ fn validate_output_paths(args: &Args) -> io::Result<()> {
             protected.push(("--sharedwith", args.sharedwith.as_deref()));
             new_outputs.push(("--sharedout", args.sharedout.as_deref()));
         } else {
-            protected.extend([
-                ("--in", args.r#in.as_deref().filter(|path| *path != "-")),
-                ("--in2", args.in2.as_deref()),
-            ]);
+            protected.extend(read_inputs);
             protected.extend(read_outputs);
             let second_index = ("--binref2", args.binref2.as_deref());
-            for output in read_outputs
-                .into_iter()
-                .chain([("--saveref", saveref.as_deref())])
-            {
+            for output in read_outputs.into_iter().chain([save_output]) {
                 reject_path_collision(second_index, output)?;
             }
             new_outputs.push(("--profile", args.profile.as_deref()));
